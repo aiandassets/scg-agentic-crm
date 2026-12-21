@@ -45,25 +45,39 @@ CONTRACTOR_LADDER = [
 ]
 
 AD_PACK_KEYS = {"starter_99", "pro_199", "agency_299"}
+SALES_PLAYBOOK_KEYS = {"sales_training_67", "sales_training_47_oto"}
 
+# Ordered specific -> general to match all 5 <option> values from /calculator/can-i-quit-my-job/
 WHY_HOOKS: dict[str, dict[str, str]] = {
-    "time freedom": {
-        "hook": "You started looking at sealcoating so you could stop trading every daylight hour for someone else's schedule.",
-        "cta_note": "Build a repeatable route and simple pricing so you own your week.",
-    },
-    "ai anxiety": {
+    "ai-proof": {
         "hook": "AI is rewriting desk jobs fast, and nobody is downloading an app that seals a real asphalt driveway in person.",
         "cta_note": "Local hands-on trades give you a skill people still pay cash to get done right.",
     },
-    "family legacy": {
-        "hook": "Building a clean, honest service business your family can count on starts with simple numbers and repeat work.",
+    "leave for my kids": {
+        "hook": "Building a clean, honest service business you can leave for your kids starts with simple numbers and repeat work.",
         "cta_note": "Every neat job on a neighbor's street turns into a referral your family can be proud of.",
     },
-    "side income": {
-        "hook": "Adding steady weekend cash flow does not require a huge rig or a pile of debt.",
+    "cap on my paycheck": {
+        "hook": "Working for someone else puts a ceiling on every hour you give them — running your own route puts the upside back in your hands.",
+        "cta_note": "Price every driveway by the real square footage and prep so each job pays you what it should.",
+    },
+    "weekend side hustle": {
+        "hook": "Testing sealcoating as a weekend side hustle first does not require a huge rig or a pile of debt.",
         "cta_note": "A tight starter setup and clear bidding rules can pay for itself on your first few driveways.",
     },
+    "full-time": {
+        "hook": "You started looking at sealcoating so you could stop trading every daylight hour for someone else's schedule.",
+        "cta_note": "Build a repeatable route and simple pricing so you own your week.",
+    },
 }
+
+_WHY_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("ai-proof", "desk job", "ai anxiety", "replace my"), "ai-proof"),
+    (("leave for my kids", "family legacy", "for my kids"), "leave for my kids"),
+    (("cap on my paycheck", "uncapped", "for someone else"), "cap on my paycheck"),
+    (("weekend side hustle", "side hustle", "side income"), "weekend side hustle"),
+    (("full-time", "full time", "time freedom", "control of my schedule"), "full-time"),
+)
 
 DEFAULT_WHY_HOOK = {
     "hook": "Starting a clean, profitable sealcoating route comes down to three things: clear math, solid prep, and answering the phone.",
@@ -284,9 +298,18 @@ def tier_is_owned(tier_key: str | None, owned_products: Any) -> bool:
     owned = normalize_owned_products(owned_products)
     if tier_key == "starter_99":
         return bool(owned & AD_PACK_KEYS)
+    if tier_key == "sales_training_67":
+        return bool(owned & SALES_PLAYBOOK_KEYS)
     if tier_key == "SCG-FULL-AI-STACK":
         return any(sku in owned for sku in AI_STACK_SKUS)
     return tier_key in owned
+
+
+def expand_product_equivalents(product_keys: Any) -> set[str]:
+    owned = normalize_owned_products(product_keys)
+    if owned & SALES_PLAYBOOK_KEYS:
+        owned = owned | SALES_PLAYBOOK_KEYS
+    return owned
 
 
 def next_unowned_contractor_offer(owned_products: Any, preferred_tier: str | None = None) -> tuple[str, str, str]:
@@ -308,13 +331,20 @@ def resolve_why_hook(why_motivation: str | None) -> dict[str, str]:
     raw = (why_motivation or "").strip().lower()
     if not raw:
         return DEFAULT_WHY_HOOK
-    for key, val in WHY_HOOKS.items():
-        if key in raw:
-            return val
+    for needles, hook_key in _WHY_ALIASES:
+        if any(needle in raw for needle in needles):
+            return WHY_HOOKS[hook_key]
     return DEFAULT_WHY_HOOK
 
 
-def _render_html(greeting: str, paragraphs: list[str], cta_label: str, cta_url: str, extra_links: list[tuple[str, str]] | None = None) -> str:
+def _render_html(
+    greeting: str,
+    paragraphs: list[str],
+    cta_label: str,
+    cta_url: str,
+    extra_links: list[tuple[str, str]] | None = None,
+    unsubscribe_url: str | None = None,
+) -> str:
     body_p = "".join(
         f'<p style="margin:0 0 14px;line-height:1.55;color:#1f2937;font-size:15px;">{html.escape(p)}</p>'
         for p in paragraphs
@@ -333,11 +363,15 @@ def _render_html(greeting: str, paragraphs: list[str], cta_label: str, cta_url: 
         f'padding:12px 22px;border-radius:6px;text-decoration:none;font-size:15px;">'
         f'{html.escape(cta_label)}</a></p>'
     )
+    unsub_html = (
+        f'<a href="{html.escape(unsubscribe_url, quote=True)}" style="color:#6b7280;text-decoration:underline;">Unsubscribe</a> (or reply <strong>UNSUBSCRIBE</strong>).'
+        if unsubscribe_url
+        else 'Reply <strong>UNSUBSCRIBE</strong> anytime to opt out.'
+    )
     footer = (
         '<hr style="border:none;border-top:1px solid #e5e7eb;margin:28px 0 14px;" />'
         '<p style="margin:0;color:#6b7280;font-size:12px;line-height:1.5;">'
-        f'{html.escape(CAN_SPAM_ADDRESS)} &bull; '
-        'Reply <strong>UNSUBSCRIBE</strong> anytime to opt out.'
+        f'{html.escape(CAN_SPAM_ADDRESS)} &bull; {unsub_html}'
         '</p>'
     )
     return (
@@ -350,7 +384,14 @@ def _render_html(greeting: str, paragraphs: list[str], cta_label: str, cta_url: 
     )
 
 
-def _render_text(greeting: str, paragraphs: list[str], cta_label: str, cta_url: str, extra_links: list[tuple[str, str]] | None = None) -> str:
+def _render_text(
+    greeting: str,
+    paragraphs: list[str],
+    cta_label: str,
+    cta_url: str,
+    extra_links: list[tuple[str, str]] | None = None,
+    unsubscribe_url: str | None = None,
+) -> str:
     lines = [greeting, ""]
     for p in paragraphs:
         lines.extend([p, ""])
@@ -359,12 +400,12 @@ def _render_text(greeting: str, paragraphs: list[str], cta_label: str, cta_url: 
         for lbl, u in extra_links:
             lines.append(f"- {lbl}: {u}")
         lines.append("")
-    lines.extend([
-        "— Brett Schick",
-        "The Sealcoat Guru",
-        "",
-        f"{CAN_SPAM_ADDRESS} | Reply UNSUBSCRIBE anytime to opt out.",
-    ])
+    unsub_line = (
+        f"{CAN_SPAM_ADDRESS} | UNSUBSCRIBE: {unsubscribe_url}"
+        if unsubscribe_url
+        else f"{CAN_SPAM_ADDRESS} | Reply UNSUBSCRIBE anytime to opt out."
+    )
+    lines.extend(["— Brett Schick", "The Sealcoat Guru", "", unsub_line])
     return "\n".join(lines)
 
 
@@ -378,6 +419,7 @@ def render_email(
     owned_products: Any = None,
     sku: str | None = None,
     recovery_url: str | None = None,
+    unsubscribe_url: str | None = None,
 ) -> dict[str, str]:
     """Render plain-text and HTML email body for a lane/step."""
     first = (contact_name or "").strip().split(" ")[0]
@@ -517,6 +559,6 @@ def render_email(
 
     return {
         "subject": subject,
-        "text": _render_text(greeting, paragraphs, cta_label, cta_url, extras),
-        "html": _render_html(greeting, paragraphs, cta_label, cta_url, extras),
+        "text": _render_text(greeting, paragraphs, cta_label, cta_url, extras, unsubscribe_url=unsubscribe_url),
+        "html": _render_html(greeting, paragraphs, cta_label, cta_url, extras, unsubscribe_url=unsubscribe_url),
     }

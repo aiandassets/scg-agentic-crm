@@ -49,13 +49,19 @@ CREATE TABLE IF NOT EXISTS deals (
     recurring_cents INTEGER NOT NULL DEFAULT 0,
     source_video_id TEXT,
     notes TEXT,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE deals ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+
 CREATE INDEX IF NOT EXISTS idx_deals_contact_id ON deals (contact_id);
 CREATE INDEX IF NOT EXISTS idx_deals_pipeline_stage ON deals (pipeline, stage);
 CREATE INDEX IF NOT EXISTS idx_deals_source_video_id ON deals (source_video_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_deals_stripe_session_id
+    ON deals ((metadata->>'stripe_session_id'))
+    WHERE metadata->>'stripe_session_id' IS NOT NULL AND metadata->>'stripe_session_id' <> '';
 
 CREATE TABLE IF NOT EXISTS events (
     event_id TEXT PRIMARY KEY,

@@ -3,6 +3,7 @@
 CLI:
   /usr/bin/python3 scg_agentic_crm/backend/crm_daemon.py --once [--dry-run]
   /usr/bin/python3 scg_agentic_crm/backend/crm_daemon.py --seed-legacy
+  /usr/bin/python3 scg_agentic_crm/backend/crm_daemon.py --replay-resend
   /usr/bin/python3 scg_agentic_crm/backend/crm_daemon.py --test-email you@example.com
 """
 
@@ -14,7 +15,6 @@ import os
 import subprocess
 import sys
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,8 +24,9 @@ BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from crm_config import load_config, redact_secrets
+from crm_config import build_unsubscribe_url, load_config, load_sku_catalog, redact_secrets
 from crm_db import (
+    CRM_STEP_TO_LEGACY_STEP,
     bump_dlq_attempt,
     connect,
     email_has_paid_order,
@@ -35,6 +36,7 @@ from crm_db import (
     funnel_health,
     increment_variant_send,
     record_health_check,
+    replay_resend_events,
     resolve_dlq,
     seed_legacy_state,
     select_ab_variant,
@@ -49,12 +51,17 @@ MARKER_MAP: dict[str, str] = {
     "[SEALCOAT_VIDEO_SUBMISSION]": "video-submission",
     "[SEALCOAT_ABANDONED_CHECKOUT]": "abandoned-checkout",
     "[SEALCOAT_RESEND_EVENT]": "resend-event",
+    "[SEALCOAT_UNSUBSCRIBE]": "unsubscribe",
     "SCG_STRIPE_FULFILLMENT_EVENT:": "stripe-event",
 }
 
-ALERT_RATE_LIMIT_FILE = Path(__file__).resolve().parent.parent / "logs" / ".last_alert_ts"
+LOGS_DIR = Path(__file__).resolve().parent.parent / "logs"
+ALERT_RATE_LIMIT_FILE = LOGS_DIR / ".last_alert_ts"
+LEGACY_SEED_MARKER = LOGS_DIR / ".legacy_seeded_v1"
+REPLY_TO_EMAIL = "info@thesealcoatguru.com"
 RETRY_BACKOFF_MINUTES = (5, 30, 120)
 MAX_RETRIES = 3
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 
 def parse_marker_lines(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
@@ -89,15 +96,12 @@ def parse_marker_lines(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
             if isinstance(wrapper, dict):
                 candidates: list[str] = []
                 data_obj = wrapper.get("data")
-                if isinstance(data_obj, dict):
+                sources = (data_obj, wrapper) if isinstance(data_obj, dict) else (wrapper,)
+                for src in sources:
                     for field in ("message", "text", "log", "stdout"):
-                        val = data_obj.get(field)
+                        val = src.get(field)
                         if isinstance(val, str) and val:
                             candidates.append(val)
-                for field in ("message", "text", "log", "stdout"):
-                    val = wrapper.get(field)
-                    if isinstance(val, str) and val:
-                        candidates.append(val)
                 if candidates:
                     for text in candidates:
                         scan_text(text)
@@ -108,23 +112,13 @@ def parse_marker_lines(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
     return found
 
 
-def pull_vercel_logs(cfg: dict[str, Any], *, since: str = "20m", limit: int = 500) -> tuple[list[tuple[str, dict[str, Any]]], str | None]:
+def pull_vercel_logs(cfg: dict[str, Any], *, since: str = "2h", limit: int = 1000) -> tuple[list[tuple[str, dict[str, Any]]], str | None]:
     cwd = Path(cfg["studio_root"]) / "web_hub"
     if not cwd.is_dir():
         return [], f"web_hub directory missing: {cwd}"
     env = os.environ.copy()
     env["PATH"] = "/Users/premiumpin/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    cmd = [
-        "/Users/premiumpin/.local/bin/npx",
-        "--yes",
-        "vercel",
-        "logs",
-        "--since",
-        since,
-        "--limit",
-        str(limit),
-        "--json",
-    ]
+    cmd = ["/Users/premiumpin/.local/bin/npx", "--yes", "vercel", "logs", "--since", since, "--limit", str(limit), "--json"]
     try:
         proc = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=60)
     except Exception as exc:
@@ -138,14 +132,51 @@ def pull_vercel_logs(cfg: dict[str, Any], *, since: str = "20m", limit: int = 50
 def _stripe_get(url: str, key: str) -> dict[str, Any]:
     req = urllib.request.Request(
         url,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "User-Agent": "SCG-Agentic-CRM/1.0",
-        },
+        headers={"Authorization": f"Bearer {key}", "User-Agent": "SCG-Agentic-CRM/1.0"},
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _resolve_session_products(sess: dict[str, Any], items_data: list[dict[str, Any]], by_price_id: dict[str, str]) -> list[str]:
+    """Resolve canonical product SKUs from BOTH line_items (preserving bumps) and session metadata."""
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        val = str(raw or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            keys.append(val)
+
+    for li in items_data:
+        if not isinstance(li, dict):
+            continue
+        price = li.get("price") or {}
+        price_id = str(price.get("id") or "").strip()
+        p_meta = price.get("metadata") or {}
+        prod = price.get("product") if isinstance(price.get("product"), dict) else {}
+        prod_meta = prod.get("metadata") or {}
+        if price_id in by_price_id:
+            _add(by_price_id[price_id])
+        elif p_meta.get("scg_sku"):
+            _add(p_meta["scg_sku"])
+        elif p_meta.get("sku"):
+            _add(p_meta["sku"])
+        elif prod_meta.get("scg_sku"):
+            _add(prod_meta["scg_sku"])
+        elif prod_meta.get("sku"):
+            _add(prod_meta["sku"])
+        elif li.get("description"):
+            _add(str(li["description"])[:80])
+
+    meta = sess.get("metadata") or {}
+    if meta.get("sku"):
+        _add(meta["sku"])
+    if meta.get("product_key"):
+        _add(meta["product_key"])
+    return keys
 
 
 def reconcile_stripe_sessions(conn, cfg: dict[str, Any], *, limit: int = 50, dry_run: bool = False) -> dict[str, Any]:
@@ -157,9 +188,10 @@ def reconcile_stripe_sessions(conn, cfg: dict[str, Any], *, limit: int = 50, dry
     except Exception as exc:
         return {"skipped": False, "error": redact_secrets(str(exc), cfg), "processed": 0}
 
-    sessions = data.get("data") or []
+    studio_root = Path(cfg["studio_root"]) if cfg.get("studio_root") else None
+    by_price_id = load_sku_catalog(studio_root)["by_price_id"]
     processed = 0
-    for sess in sessions:
+    for sess in data.get("data") or []:
         if not isinstance(sess, dict):
             continue
         sess_id = str(sess.get("id") or "")
@@ -170,31 +202,28 @@ def reconcile_stripe_sessions(conn, cfg: dict[str, Any], *, limit: int = 50, dry
         meta = sess.get("metadata") or {}
         payment_status = str(sess.get("payment_status") or "").lower()
         sess_status = str(sess.get("status") or "").lower()
-        if payment_status == "paid":
+        if payment_status in ("paid", "no_payment_required"):
             norm_status = "paid"
         elif sess_status == "expired":
             norm_status = "expired"
         else:
             norm_status = "open"
 
-        product_keys: list[str] = []
-        if meta.get("sku"):
-            product_keys.append(str(meta["sku"]).strip())
-        if meta.get("product_key"):
-            product_keys.append(str(meta["product_key"]).strip())
-        if not product_keys and not dry_run:
+        # Always fetch line_items (even when metadata.sku is set) so order bumps are never dropped.
+        items_data: list[dict[str, Any]] = []
+        if not dry_run:
             try:
-                items = _stripe_get(f"https://api.stripe.com/v1/checkout/sessions/{sess_id}/line_items?limit=10", key)
-                for li in items.get("data") or []:
-                    price = li.get("price") or {}
-                    p_meta = price.get("metadata") or {}
-                    if p_meta.get("sku"):
-                        product_keys.append(str(p_meta["sku"]).strip())
-                    elif li.get("description"):
-                        product_keys.append(str(li["description"]).strip()[:80])
+                items_resp = _stripe_get(f"https://api.stripe.com/v1/checkout/sessions/{sess_id}/line_items?limit=25", key)
+                items_data = items_resp.get("data") or []
             except Exception:
-                pass
+                items_data = []
 
+        product_keys = _resolve_session_products(sess, items_data, by_price_id)
+        recovery_url = (
+            sess.get("url")
+            if norm_status == "open"
+            else ((sess.get("after_expiration") or {}).get("recovery") or {}).get("url")
+        )
         payload = {
             "stripe_session_id": sess_id,
             "email": email,
@@ -204,13 +233,15 @@ def reconcile_stripe_sessions(conn, cfg: dict[str, Any], *, limit: int = 50, dry
             "mode": sess.get("mode") or "payment",
             "subscription_id": sess.get("subscription"),
             "status": norm_status,
+            "livemode": sess.get("livemode"),
             "utm_source": meta.get("utm_source"),
             "utm_campaign": meta.get("utm_campaign"),
             "video_id": meta.get("video_id") or meta.get("v"),
-            "recovery_url": sess.get("url") if norm_status == "open" else None,
+            "recovery_url": recovery_url,
+            "event_type": "checkout.session.expired" if norm_status == "expired" else ("checkout.session.completed" if norm_status == "paid" else ""),
         }
         if not dry_run:
-            ingest_event(conn, "stripe-event", payload, source="stripe_reconcile")
+            ingest_event(conn, "stripe-event", payload, source="stripe_reconcile", studio_root=studio_root)
         processed += 1
     return {"skipped": False, "processed": processed}
 
@@ -224,18 +255,26 @@ def send_via_resend(
     html_body: str,
     tags: list[dict[str, str]] | None = None,
     idempotency_key: str | None = None,
+    unsubscribe_url: str | None = None,
 ) -> tuple[bool, int, str | None, str | None]:
-    """Send email through Resend API. Returns (ok, http_status, resend_id, error)."""
+    """Send email through Resend API with Reply-To + RFC 8058 One-Click Unsubscribe."""
     api_key = str(cfg.get("resend_api_key") or "").strip()
     if not api_key:
         return False, 0, None, "missing_resend_api_key"
+    unsub_url = unsubscribe_url or build_unsubscribe_url(to_email, str(cfg.get("unsubscribe_secret") or ""))
     body: dict[str, Any] = {
         "from": cfg["resend_from"],
         "to": [to_email],
+        "reply_to": REPLY_TO_EMAIL,
         "subject": subject,
         "text": text_body,
         "html": html_body,
     }
+    if unsub_url:
+        body["headers"] = {
+            "List-Unsubscribe": f"<{unsub_url}>",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        }
     if tags:
         body["tags"] = tags
     headers = {
@@ -270,35 +309,93 @@ def _eligible_lanes_for_contact(contact: dict[str, Any]) -> list[tuple[str, str 
     tags = set(contact.get("tags") or [])
     owned = contact.get("owned_products") or []
     lanes: list[tuple[str, str | None, str | None]] = []
-
     if role == "homeowner":
         lanes.append(("homeowner", None, None))
     elif role == "contractor":
         lanes.append(("contractor", None, None))
-
     if "ai_waitlist" in tags and not owns_any_ai_stack(owned):
-        sku_hint = None
-        for t in sorted(tags):
-            if t.startswith("sku:SCG-"):
-                sku_hint = t.split(":", 1)[1]
-                break
+        sku_hint = next((t.split(":", 1)[1] for t in sorted(tags) if t.startswith("sku:SCG-")), None)
         lanes.append(("ai_vsl", sku_hint, None))
     return lanes
 
 
+def _is_step_already_sent(existing_keys: set[str], idem: str, email: str, step_id: str) -> bool:
+    if idem in existing_keys:
+        return True
+    clean = email.strip().lower()
+    if f"legacy:{clean}:{step_id}" in existing_keys:
+        return True
+    legacy_sid = CRM_STEP_TO_LEGACY_STEP.get(step_id)
+    return bool(legacy_sid and f"legacy:{clean}:{legacy_sid}" in existing_keys)
+
+
+def _record_delivery_outcome(
+    conn,
+    item: dict[str, Any],
+    variant: dict[str, Any],
+    *,
+    ok: bool,
+    status: int,
+    resend_id: str | None,
+    err: str | None,
+    now: datetime,
+    stats: dict[str, Any],
+) -> None:
+    with conn.cursor() as cur:
+        if ok:
+            cur.execute(
+                """
+                INSERT INTO email_deliveries (
+                    idempotency_key, contact_id, email, lane, step_id,
+                    variant_id, subject, resend_email_id, status, sent_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'sent', NOW())
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """,
+                (item["idempotency_key"], item["contact_id"], item["email"], item["lane"], item["step_id"], variant["variant_id"], variant["subject"], resend_id),
+            )
+            increment_variant_send(conn, item["lane"], item["step_id"], variant["variant_id"])
+            stats["sent"] += 1
+        elif status in TRANSIENT_HTTP_CODES:
+            next_at = now + timedelta(minutes=RETRY_BACKOFF_MINUTES[0])
+            cur.execute(
+                """
+                INSERT INTO email_deliveries (
+                    idempotency_key, contact_id, email, lane, step_id,
+                    variant_id, subject, status, retry_count, next_retry_at, last_error
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'retry', 1, %s, %s)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """,
+                (item["idempotency_key"], item["contact_id"], item["email"], item["lane"], item["step_id"], variant["variant_id"], variant["subject"], next_at, err),
+            )
+            stats["retried"] += 1
+        else:
+            cur.execute(
+                """
+                INSERT INTO email_deliveries (
+                    idempotency_key, contact_id, email, lane, step_id,
+                    variant_id, subject, status, retry_count, last_error
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'failed', 1, %s)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """,
+                (item["idempotency_key"], item["contact_id"], item["email"], item["lane"], item["step_id"], variant["variant_id"], variant["subject"], err),
+            )
+
+
 def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_sends: int = 25) -> dict[str, Any]:
-    """Queue and send due 3-lane emails + abandoned checkout recovery."""
+    """Queue and send due 3-lane emails + abandoned checkout recovery (open + expired)."""
     stats = {"planned": 0, "sent": 0, "retried": 0, "skipped_no_resend_key": False, "cancelled_paid": 0}
-    has_resend_key = bool(str(cfg.get("resend_api_key") or "").strip())
-    if not has_resend_key and not dry_run:
+    if not str(cfg.get("resend_api_key") or "").strip() and not dry_run:
         stats["skipped_no_resend_key"] = True
         return stats
 
     now = datetime.now(timezone.utc)
+    unsub_secret = str(cfg.get("unsubscribe_secret") or "")
     due_items: list[dict[str, Any]] = []
 
     with conn.cursor() as cur:
-        # 1) Retry previously failed transient deliveries
         cur.execute(
             """
             SELECT ed.*, c.name AS contact_name, c.why_motivation, c.owned_products
@@ -316,38 +413,33 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
         for row in cur.fetchall():
             due_items.append({"mode": "retry", "row": dict(row)})
 
-        # 2) Abandoned checkout recovery from open orders
         cur.execute(
             """
             SELECT o.*, c.id AS cid, c.name AS contact_name, c.why_motivation,
                    c.owned_products, c.unsubscribed, c.bounced, c.complained
             FROM orders o
             JOIN contacts c ON c.id = o.contact_id
-            WHERE o.status = 'open'
+            WHERE o.status IN ('open', 'expired')
+              AND o.stripe_session_id NOT LIKE 'test_%'
+              AND o.stripe_session_id NOT LIKE 'cs_test_%'
               AND NOT (c.unsubscribed OR c.bounced OR c.complained)
             ORDER BY o.created_at ASC
             LIMIT 200
             """
         )
-        open_orders = [dict(r) for r in cur.fetchall()]
+        ab_orders = [dict(r) for r in cur.fetchall()]
+        recovery_by_sid = {o["stripe_session_id"]: o.get("recovery_url") for o in ab_orders if o.get("recovery_url")}
 
-        # 3) Active contacts for 3 main lanes
         cur.execute(
-            """
-            SELECT * FROM contacts
-            WHERE NOT (unsubscribed OR bounced OR complained)
-            ORDER BY created_at ASC
-            LIMIT 500
-            """
+            "SELECT * FROM contacts WHERE NOT (unsubscribed OR bounced OR complained) ORDER BY created_at ASC LIMIT 500"
         )
         contacts = [dict(r) for r in cur.fetchall()]
 
         cur.execute("SELECT idempotency_key FROM email_deliveries")
         existing_keys = {r["idempotency_key"] for r in cur.fetchall()}
 
-    # Evaluate abandoned checkout steps
     ab_steps = [s for s in DRIP_STEPS if s.lane == "abandoned_checkout"]
-    for order in open_orders:
+    for order in ab_orders:
         pkeys = order.get("product_keys") or []
         if email_has_paid_order(conn, order["email"], pkeys if pkeys else None):
             stats["cancelled_paid"] += 1
@@ -371,9 +463,8 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
                 "recovery_url": order.get("recovery_url"),
             })
             existing_keys.add(idem)
-            break  # Max 1 abandoned checkout step per order per tick
+            break
 
-    # Evaluate homeowner, contractor, ai_vsl steps
     steps_by_lane: dict[str, list[Any]] = {}
     for s in DRIP_STEPS:
         if s.lane != "abandoned_checkout":
@@ -384,7 +475,7 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
         for lane, sku_hint, rec_url in _eligible_lanes_for_contact(contact):
             for step in steps_by_lane.get(lane, []):
                 idem = f"{lane}:{contact['id']}:{step.step_id}"
-                if idem in existing_keys or age_hours < step.delay_hours:
+                if age_hours < step.delay_hours or _is_step_already_sent(existing_keys, idem, contact["email"], step.step_id):
                     continue
                 due_items.append({
                     "mode": "new",
@@ -400,12 +491,17 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
                     "recovery_url": rec_url,
                 })
                 existing_keys.add(idem)
-                break  # Max 1 step per lane per contact per tick
+                break
 
     for item in due_items[:max_sends]:
         stats["planned"] += 1
         if item["mode"] == "retry":
             row = item["row"]
+            unsub_url = build_unsubscribe_url(row["email"], unsub_secret)
+            rec_url = None
+            if row["lane"] == "abandoned_checkout" and row["idempotency_key"].startswith("ab:"):
+                sid = row["idempotency_key"].split(":", 2)[1]
+                rec_url = recovery_by_sid.get(sid)
             rendered = render_email(
                 lane=row["lane"],
                 step_id=row["step_id"],
@@ -413,6 +509,8 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
                 contact_name=row.get("contact_name"),
                 why_motivation=row.get("why_motivation"),
                 owned_products=row.get("owned_products") or [],
+                recovery_url=rec_url,
+                unsubscribe_url=unsub_url,
             )
             if dry_run:
                 continue
@@ -422,39 +520,26 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
                 subject=rendered["subject"],
                 text_body=rendered["text"],
                 html_body=rendered["html"],
-                tags=[
-                    {"name": "lane", "value": row["lane"]},
-                    {"name": "step_id", "value": row["step_id"]},
-                    {"name": "variant_id", "value": row["variant_id"]},
-                ],
+                tags=[{"name": "lane", "value": row["lane"]}, {"name": "step_id", "value": row["step_id"]}, {"name": "variant_id", "value": row["variant_id"]}],
                 idempotency_key=row["idempotency_key"],
+                unsubscribe_url=unsub_url,
             )
             with conn.cursor() as cur:
                 if ok:
-                    cur.execute(
-                        "UPDATE email_deliveries SET status='sent', resend_email_id=%s, sent_at=NOW(), last_error=NULL WHERE id=%s",
-                        (resend_id, row["id"]),
-                    )
+                    cur.execute("UPDATE email_deliveries SET status='sent', resend_email_id=%s, sent_at=NOW(), last_error=NULL WHERE id=%s", (resend_id, row["id"]))
                     stats["sent"] += 1
                 else:
                     rc = int(row["retry_count"]) + 1
-                    transient = status in (429, 500, 502, 503, 504)
-                    if transient and rc < MAX_RETRIES:
-                        mins = RETRY_BACKOFF_MINUTES[min(rc - 1, len(RETRY_BACKOFF_MINUTES) - 1)]
-                        next_at = now + timedelta(minutes=mins)
-                        cur.execute(
-                            "UPDATE email_deliveries SET status='retry', retry_count=%s, next_retry_at=%s, last_error=%s WHERE id=%s",
-                            (rc, next_at, err, row["id"]),
-                        )
+                    if status in TRANSIENT_HTTP_CODES and rc < MAX_RETRIES:
+                        next_at = now + timedelta(minutes=RETRY_BACKOFF_MINUTES[min(rc - 1, len(RETRY_BACKOFF_MINUTES) - 1)])
+                        cur.execute("UPDATE email_deliveries SET status='retry', retry_count=%s, next_retry_at=%s, last_error=%s WHERE id=%s", (rc, next_at, err, row["id"]))
                         stats["retried"] += 1
                     else:
-                        cur.execute(
-                            "UPDATE email_deliveries SET status='failed', retry_count=%s, last_error=%s WHERE id=%s",
-                            (rc, err, row["id"]),
-                        )
+                        cur.execute("UPDATE email_deliveries SET status='failed', retry_count=%s, last_error=%s WHERE id=%s", (rc, err, row["id"]))
             continue
 
         variant = select_ab_variant(conn, item["lane"], item["step_id"])
+        unsub_url = build_unsubscribe_url(item["email"], unsub_secret)
         rendered = render_email(
             lane=item["lane"],
             step_id=item["step_id"],
@@ -464,103 +549,33 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
             owned_products=item.get("owned_products") or [],
             sku=item.get("sku"),
             recovery_url=item.get("recovery_url"),
+            unsubscribe_url=unsub_url,
         )
         if dry_run:
             continue
-
         ok, status, resend_id, err = send_via_resend(
             cfg,
             to_email=item["email"],
             subject=rendered["subject"],
             text_body=rendered["text"],
             html_body=rendered["html"],
-            tags=[
-                {"name": "lane", "value": item["lane"]},
-                {"name": "step_id", "value": item["step_id"]},
-                {"name": "variant_id", "value": variant["variant_id"]},
-            ],
+            tags=[{"name": "lane", "value": item["lane"]}, {"name": "step_id", "value": item["step_id"]}, {"name": "variant_id", "value": variant["variant_id"]}],
             idempotency_key=item["idempotency_key"],
+            unsubscribe_url=unsub_url,
         )
-        with conn.cursor() as cur:
-            if ok:
-                cur.execute(
-                    """
-                    INSERT INTO email_deliveries (
-                        idempotency_key, contact_id, email, lane, step_id,
-                        variant_id, subject, resend_email_id, status, sent_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'sent', NOW())
-                    ON CONFLICT (idempotency_key) DO NOTHING
-                    """,
-                    (
-                        item["idempotency_key"],
-                        item["contact_id"],
-                        item["email"],
-                        item["lane"],
-                        item["step_id"],
-                        variant["variant_id"],
-                        variant["subject"],
-                        resend_id,
-                    ),
-                )
-                increment_variant_send(conn, item["lane"], item["step_id"], variant["variant_id"])
-                stats["sent"] += 1
-            elif status in (429, 500, 502, 503, 504):
-                next_at = now + timedelta(minutes=RETRY_BACKOFF_MINUTES[0])
-                cur.execute(
-                    """
-                    INSERT INTO email_deliveries (
-                        idempotency_key, contact_id, email, lane, step_id,
-                        variant_id, subject, status, retry_count, next_retry_at, last_error
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'retry', 1, %s, %s)
-                    ON CONFLICT (idempotency_key) DO NOTHING
-                    """,
-                    (
-                        item["idempotency_key"],
-                        item["contact_id"],
-                        item["email"],
-                        item["lane"],
-                        item["step_id"],
-                        variant["variant_id"],
-                        variant["subject"],
-                        next_at,
-                        err,
-                    ),
-                )
-                stats["retried"] += 1
-            else:
-                cur.execute(
-                    """
-                    INSERT INTO email_deliveries (
-                        idempotency_key, contact_id, email, lane, step_id,
-                        variant_id, subject, status, retry_count, last_error
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'failed', 1, %s)
-                    ON CONFLICT (idempotency_key) DO NOTHING
-                    """,
-                    (
-                        item["idempotency_key"],
-                        item["contact_id"],
-                        item["email"],
-                        item["lane"],
-                        item["step_id"],
-                        variant["variant_id"],
-                        variant["subject"],
-                        err,
-                    ),
-                )
+        _record_delivery_outcome(conn, item, variant, ok=ok, status=status, resend_id=resend_id, err=err, now=now, stats=stats)
     return stats
 
 
-def replay_dlq(conn, *, dry_run: bool = False) -> dict[str, int]:
+def replay_dlq(conn, cfg: dict[str, Any] | None = None, *, dry_run: bool = False) -> dict[str, int]:
     rows = fetch_dlq_due(conn, limit=25)
     out = {"due": len(rows), "resolved": 0, "failed": 0}
     if dry_run:
         return out
+    studio_root = Path(cfg["studio_root"]) if (cfg and cfg.get("studio_root")) else None
     for row in rows:
         try:
-            ingest_event(conn, row["event_type"], row["payload"], source="dlq_replay")
+            ingest_event(conn, row["event_type"], row["payload"], source="dlq_replay", studio_root=studio_root)
             resolve_dlq(conn, row["id"])
             out["resolved"] += 1
         except Exception as exc:
@@ -577,8 +592,7 @@ def maybe_send_fault_alert(cfg: dict[str, Any], message: str, *, dry_run: bool =
     now_ts = datetime.now(timezone.utc).timestamp()
     if ALERT_RATE_LIMIT_FILE.is_file():
         try:
-            last_ts = float(ALERT_RATE_LIMIT_FILE.read_text(encoding="utf-8").strip())
-            if now_ts - last_ts < 6 * 3600:
+            if now_ts - float(ALERT_RATE_LIMIT_FILE.read_text(encoding="utf-8").strip()) < 6 * 3600:
                 return False
         except ValueError:
             pass
@@ -597,12 +611,14 @@ def maybe_send_fault_alert(cfg: dict[str, Any], message: str, *, dry_run: bool =
 
 def run_once(cfg: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
     report: dict[str, Any] = {"ok": True, "dry_run": dry_run, "remediations": []}
+    studio_root = Path(cfg["studio_root"])
     with connect(cfg) as conn:
         ensure_schema(conn)
-        if not dry_run:
-            report["legacy_seed"] = seed_legacy_state(conn, Path(cfg["studio_root"]))
+        if not dry_run and not LEGACY_SEED_MARKER.is_file():
+            report["legacy_seed"] = seed_legacy_state(conn, studio_root)
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            LEGACY_SEED_MARKER.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 
-        # 1) Vercel logs
         events, v_err = pull_vercel_logs(cfg)
         if v_err:
             report["vercel_error"] = v_err
@@ -614,7 +630,7 @@ def run_once(cfg: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
                     ingested += 1
                     continue
                 try:
-                    ingest_event(conn, ev_type, payload, source="vercel_log")
+                    ingest_event(conn, ev_type, payload, source="vercel_log", studio_root=studio_root)
                     ingested += 1
                 except Exception as exc:
                     enqueue_dlq(
@@ -626,19 +642,13 @@ def run_once(cfg: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
                     )
             report["vercel_events"] = ingested
 
-        # 2) Stripe reconciliation
         report["stripe"] = reconcile_stripe_sessions(conn, cfg, limit=50, dry_run=dry_run)
-
-        # 3) Drip & abandoned checkout scheduler
         report["drip"] = run_drip_scheduler(conn, cfg, dry_run=dry_run)
-
-        # 4) DLQ replay
-        dlq_res = replay_dlq(conn, dry_run=dry_run)
+        dlq_res = replay_dlq(conn, cfg, dry_run=dry_run)
         report["dlq"] = dlq_res
         if dlq_res["resolved"]:
             report["remediations"].append(f"replayed_dlq:{dlq_res['resolved']}")
 
-        # 5) Health check snapshot
         metrics = funnel_health(conn)
         health_ok = (metrics["dlq_open"] == 0) and not report.get("stripe", {}).get("error")
         report["ok"] = health_ok
@@ -647,6 +657,11 @@ def run_once(cfg: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
             "deals": metrics["deals"],
             "paid_orders": metrics["paid_orders"],
             "open_orders": metrics["open_orders"],
+            "expired_orders": metrics["expired_orders"],
+            "refunded_orders": metrics["refunded_orders"],
+            "emails_opened": metrics["emails_opened"],
+            "emails_clicked": metrics["emails_clicked"],
+            "emails_bounced": metrics["emails_bounced"],
             "events": metrics["events"],
             "dlq_open": metrics["dlq_open"],
         }
@@ -663,6 +678,7 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Run one sync/drip/heal cycle")
     parser.add_argument("--dry-run", action="store_true", help="Do not mutate DB or send emails")
     parser.add_argument("--seed-legacy", action="store_true", help="Idempotently seed legacy studio JSON state")
+    parser.add_argument("--replay-resend", action="store_true", help="Idempotently replay stored resend_event rows")
     parser.add_argument("--test-email", default="", help="Send a single smoke-test email via Resend")
     args = parser.parse_args()
 
@@ -671,17 +687,29 @@ def main() -> int:
         with connect(cfg) as conn:
             ensure_schema(conn)
             counts = seed_legacy_state(conn, Path(cfg["studio_root"]))
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            LEGACY_SEED_MARKER.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
         print(json.dumps({"ok": True, "seeded": counts}, indent=2))
         return 0
 
+    if args.replay_resend:
+        with connect(cfg) as conn:
+            ensure_schema(conn)
+            res = replay_resend_events(conn)
+            conn.commit()
+        print(json.dumps({"ok": True, "replayed": res}, indent=2))
+        return 0
+
     if args.test_email:
+        unsub_url = build_unsubscribe_url(args.test_email, str(cfg.get("unsubscribe_secret") or ""))
         rendered = render_email(
             lane="contractor",
             step_id="ct_day1",
             subject="[SCG CRM Smoke Test] Your first step toward a real sealcoating route",
             contact_name="Brett",
-            why_motivation="Time Freedom",
+            why_motivation="More time freedom and control of my schedule",
             owned_products=[],
+            unsubscribe_url=unsub_url,
         )
         ok, status, resend_id, err = send_via_resend(
             cfg,
@@ -690,6 +718,7 @@ def main() -> int:
             text_body=rendered["text"],
             html_body=rendered["html"],
             tags=[{"name": "lane", "value": "smoke_test"}],
+            unsubscribe_url=unsub_url,
         )
         print(json.dumps({"ok": ok, "status": status, "resend_id": resend_id, "error": err}))
         return 0 if ok else 1

@@ -15,9 +15,27 @@ from typing import Any
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
-from crm_templates import all_ab_seed_rows, normalize_owned_products
+from crm_templates import (
+    all_ab_seed_rows,
+    expand_product_equivalents,
+    normalize_owned_products,
+)
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
+LEGACY_STEP_TO_CRM_STEP: dict[str, str] = {
+    "homeowner_day2": "ho_day2",
+    "homeowner_day5": "ho_day5",
+    "homeowner_day9": "ho_day9",
+    "homeowner_day14": "ho_day14",
+    "contractor_day2": "ct_day1",
+    "contractor_day3": "ct_day3",
+    "contractor_day5": "ct_day5",
+    "contractor_day9": "ct_day9",
+    "contractor_day14": "ct_day14",
+    "contractor_day21": "ct_day21",
+}
+CRM_STEP_TO_LEGACY_STEP: dict[str, str] = {v: k for k, v in LEGACY_STEP_TO_CRM_STEP.items()}
 
 RA_TABLES: dict[str, dict[str, Any]] = {
     "contacts": {
@@ -48,11 +66,11 @@ RA_TABLES: dict[str, dict[str, Any]] = {
         "columns": {
             "id", "contact_id", "pipeline", "stage", "package_codes",
             "value_cents", "recurring_cents", "source_video_id", "notes",
-            "created_at", "updated_at",
+            "metadata", "created_at", "updated_at",
         },
         "writable": {
             "contact_id", "pipeline", "stage", "package_codes",
-            "value_cents", "recurring_cents", "source_video_id", "notes",
+            "value_cents", "recurring_cents", "source_video_id", "notes", "metadata",
         },
         "search_cols": ("pipeline", "stage", "source_video_id", "notes"),
         "default_sort": "created_at",
@@ -108,7 +126,7 @@ RA_TABLES: dict[str, dict[str, Any]] = {
     },
 }
 
-JSONB_FIELDS = {"owned_products", "tags", "package_codes", "product_keys", "payload"}
+JSONB_FIELDS = {"owned_products", "tags", "package_codes", "product_keys", "payload", "metadata"}
 
 
 def connect(cfg: dict[str, Any]):
@@ -156,26 +174,39 @@ def _clean_str(raw: Any, limit: int = 500) -> str | None:
 def _merge_unique_list(existing: Any, additions: list[str]) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
-    for item in (existing or []):
-        val = str(item).strip()
-        if val and val not in seen:
-            seen.add(val)
-            out.append(val)
-    for item in additions:
-        val = str(item).strip()
-        if val and val not in seen:
-            seen.add(val)
-            out.append(val)
+    for src in (existing or [], additions):
+        for item in src:
+            val = str(item).strip()
+            if val and val not in seen:
+                seen.add(val)
+                out.append(val)
     return out
 
 
-def _derive_state(zip_code: str | None) -> str | None:
-    if not zip_code:
-        return None
-    digits = "".join(ch for ch in str(zip_code) if ch.isdigit())
-    if len(digits) < 3:
-        return None
-    return None  # Keep blank unless explicitly supplied; avoids guessing wrong state.
+def cancel_pending_deliveries(conn, email: str, reason: str, lane: str | None = None) -> int:
+    clean = _clean_email(email)
+    if not clean:
+        return 0
+    with conn.cursor() as cur:
+        if lane:
+            cur.execute(
+                """
+                UPDATE email_deliveries
+                SET status = 'cancelled', last_error = %s
+                WHERE email = %s AND lane = %s AND status IN ('queued', 'retry')
+                """,
+                (reason, clean, lane),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE email_deliveries
+                SET status = 'cancelled', last_error = %s
+                WHERE email = %s AND status IN ('queued', 'retry')
+                """,
+                (reason, clean),
+            )
+        return cur.rowcount
 
 
 def record_event(
@@ -252,7 +283,7 @@ def upsert_contact(conn, data: dict[str, Any]) -> dict[str, Any]:
                     _clean_str(data.get("role"), 60) or "unknown",
                     _clean_str(data.get("why_motivation"), 200),
                     _clean_str(data.get("zip_code"), 20),
-                    _clean_str(data.get("state_code"), 10) or _derive_state(data.get("zip_code")),
+                    _clean_str(data.get("state_code"), 10),
                     _clean_str(data.get("utm_source") or data.get("first_utm_source"), 120),
                     _clean_str(data.get("utm_medium") or data.get("first_utm_medium"), 120),
                     _clean_str(data.get("utm_campaign") or data.get("first_utm_campaign"), 160),
@@ -346,20 +377,19 @@ def upsert_deal(
     recurring_cents: int = 0,
     source_video_id: str | None = None,
     notes: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    stripe_session_id: str | None = None,
+    close_open_pipeline: bool = False,
 ) -> dict[str, Any]:
     codes = _merge_unique_list([], [str(c) for c in (package_codes or [])])
+    meta = dict(metadata or {})
+    sid = _clean_str(stripe_session_id or meta.get("stripe_session_id"), 200)
+    if sid:
+        meta["stripe_session_id"] = sid
+
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT * FROM deals
-            WHERE contact_id = %s AND pipeline = %s
-            ORDER BY id DESC LIMIT 1
-            """,
-            (contact_id, pipeline),
-        )
-        existing = cur.fetchone()
-        if existing and existing["stage"] not in ("won", "lost"):
-            merged_codes = _merge_unique_list(existing.get("package_codes"), codes)
+        def _update_existing(existing_row: Any) -> dict[str, Any]:
+            merged_codes = _merge_unique_list(existing_row.get("package_codes"), codes)
             cur.execute(
                 """
                 UPDATE deals
@@ -369,33 +399,88 @@ def upsert_deal(
                     recurring_cents = GREATEST(recurring_cents, %s),
                     source_video_id = COALESCE(source_video_id, %s),
                     notes = COALESCE(%s, notes),
+                    metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb,
                     updated_at = NOW()
                 WHERE id = %s
                 RETURNING *
                 """,
-                (stage, Json(merged_codes), int(value_cents), int(recurring_cents), source_video_id, notes, existing["id"]),
+                (
+                    stage,
+                    Json(merged_codes),
+                    int(value_cents),
+                    int(recurring_cents),
+                    source_video_id,
+                    notes,
+                    Json(meta),
+                    existing_row["id"],
+                ),
             )
             return dict(cur.fetchone())
+
+        if sid:
+            cur.execute("SELECT * FROM deals WHERE metadata->>'stripe_session_id' = %s LIMIT 1", (sid,))
+            by_sid = cur.fetchone()
+            if by_sid:
+                return _update_existing(by_sid)
+
+            if close_open_pipeline:
+                cur.execute(
+                    """
+                    SELECT * FROM deals
+                    WHERE contact_id = %s AND pipeline = %s AND stage NOT IN ('won', 'lost')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (contact_id, pipeline),
+                )
+                open_deal = cur.fetchone()
+                if open_deal:
+                    return _update_existing(open_deal)
+
+            cur.execute(
+                """
+                INSERT INTO deals (
+                    contact_id, pipeline, stage, package_codes,
+                    value_cents, recurring_cents, source_video_id, notes, metadata
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT ((metadata->>'stripe_session_id'))
+                    WHERE metadata->>'stripe_session_id' IS NOT NULL AND metadata->>'stripe_session_id' <> ''
+                DO UPDATE SET
+                    stage = EXCLUDED.stage,
+                    package_codes = (
+                        SELECT COALESCE(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb)
+                        FROM jsonb_array_elements_text(deals.package_codes || EXCLUDED.package_codes) AS elem
+                    ),
+                    value_cents = GREATEST(deals.value_cents, EXCLUDED.value_cents),
+                    recurring_cents = GREATEST(deals.recurring_cents, EXCLUDED.recurring_cents),
+                    source_video_id = COALESCE(deals.source_video_id, EXCLUDED.source_video_id),
+                    notes = COALESCE(EXCLUDED.notes, deals.notes),
+                    metadata = COALESCE(deals.metadata, '{}'::jsonb) || EXCLUDED.metadata,
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                (contact_id, pipeline, stage, Json(codes), int(value_cents), int(recurring_cents), source_video_id, notes, Json(meta)),
+            )
+            return dict(cur.fetchone())
+
+        cur.execute(
+            "SELECT * FROM deals WHERE contact_id = %s AND pipeline = %s ORDER BY id DESC LIMIT 1",
+            (contact_id, pipeline),
+        )
+        existing = cur.fetchone()
+        if existing and existing["stage"] not in ("won", "lost"):
+            return _update_existing(existing)
 
         cur.execute(
             """
             INSERT INTO deals (
                 contact_id, pipeline, stage, package_codes,
-                value_cents, recurring_cents, source_video_id, notes
+                value_cents, recurring_cents, source_video_id, notes, metadata
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
-            (
-                contact_id,
-                pipeline,
-                stage,
-                Json(codes),
-                int(value_cents),
-                int(recurring_cents),
-                source_video_id,
-                notes,
-            ),
+            (contact_id, pipeline, stage, Json(codes), int(value_cents), int(recurring_cents), source_video_id, notes, Json(meta)),
         )
         return dict(cur.fetchone())
 
@@ -417,6 +502,14 @@ def upsert_order(conn, data: dict[str, Any]) -> dict[str, Any]:
     recovery_url = _clean_str(data.get("recovery_url"), 600)
     subscription_id = _clean_str(data.get("subscription_id"), 120)
 
+    tags: list[str] = []
+    if status == "paid":
+        tags.append("customer")
+    elif status in ("open", "expired"):
+        tags.append("checkout_started")
+    elif status in ("refunded", "disputed", "past_due", "canceled"):
+        tags.append(status)
+
     contact = upsert_contact(
         conn,
         {
@@ -426,7 +519,7 @@ def upsert_order(conn, data: dict[str, Any]) -> dict[str, Any]:
             "utm_source": utm_source,
             "utm_campaign": utm_campaign,
             "video_id": video_id,
-            "tags": ["customer"] if status == "paid" else ["checkout_started"],
+            "tags": tags,
         },
     )
 
@@ -442,13 +535,24 @@ def upsert_order(conn, data: dict[str, Any]) -> dict[str, Any]:
             ON CONFLICT (stripe_session_id) DO UPDATE SET
                 contact_id = COALESCE(EXCLUDED.contact_id, orders.contact_id),
                 product_keys = CASE
-                    WHEN jsonb_array_length(EXCLUDED.product_keys) > 0 THEN EXCLUDED.product_keys
-                    ELSE orders.product_keys
+                    WHEN jsonb_array_length(EXCLUDED.product_keys) = 0 THEN orders.product_keys
+                    WHEN jsonb_array_length(orders.product_keys) = 0 THEN EXCLUDED.product_keys
+                    ELSE (
+                        SELECT jsonb_agg(DISTINCT elem ORDER BY elem)
+                        FROM jsonb_array_elements_text(orders.product_keys || EXCLUDED.product_keys) AS elem
+                    )
                 END,
                 amount_cents = GREATEST(orders.amount_cents, EXCLUDED.amount_cents),
                 subscription_id = COALESCE(EXCLUDED.subscription_id, orders.subscription_id),
                 status = CASE
-                    WHEN orders.status = 'paid' THEN 'paid'
+                    WHEN EXCLUDED.status IN (
+                        'refunded', 'disputed', 'past_due', 'canceled',
+                        'test_refunded', 'test_disputed', 'test_past_due', 'test_canceled'
+                    ) THEN EXCLUDED.status
+                    WHEN orders.status IN ('refunded', 'disputed', 'test_refunded', 'test_disputed')
+                        THEN orders.status
+                    WHEN orders.status = 'paid' AND EXCLUDED.status IN ('open', 'expired')
+                        THEN 'paid'
                     ELSE EXCLUDED.status
                 END,
                 utm_source = COALESCE(orders.utm_source, EXCLUDED.utm_source),
@@ -475,17 +579,7 @@ def upsert_order(conn, data: dict[str, Any]) -> dict[str, Any]:
         order = dict(cur.fetchone())
 
         if status == "paid":
-            # Cancel pending abandoned-checkout emails for this email.
-            cur.execute(
-                """
-                UPDATE email_deliveries
-                SET status = 'cancelled', last_error = 'order_paid'
-                WHERE email = %s
-                  AND lane = 'abandoned_checkout'
-                  AND status IN ('queued', 'retry')
-                """,
-                (email,),
-            )
+            cancel_pending_deliveries(conn, email, "order_paid", lane="abandoned_checkout")
             # Attribute conversion to the most recent sent email delivery within 14 days (if unattributed).
             cur.execute(
                 """
@@ -521,7 +615,7 @@ def upsert_order(conn, data: dict[str, Any]) -> dict[str, Any]:
 
 def email_has_paid_order(conn, email: str, product_keys: list[str] | None = None) -> bool:
     clean = _clean_email(email)
-    wanted = normalize_owned_products(product_keys)
+    wanted = expand_product_equivalents(product_keys)
     with conn.cursor() as cur:
         cur.execute(
             "SELECT product_keys FROM orders WHERE email = %s AND status = 'paid'",
@@ -532,11 +626,7 @@ def email_has_paid_order(conn, email: str, product_keys: list[str] | None = None
         return False
     if not wanted:
         return True
-    for r in rows:
-        owned = normalize_owned_products(r.get("product_keys"))
-        if owned & wanted:
-            return True
-    return False
+    return any(expand_product_equivalents(r.get("product_keys")) & wanted for r in rows)
 
 
 def wilson_lower_bound(score: float, n: int, z: float = 1.96) -> float:
@@ -617,8 +707,8 @@ def increment_variant_send(conn, lane: str, step_id: str, variant_id: str) -> No
 
 
 def apply_resend_event(conn, event_payload: dict[str, Any]) -> dict[str, Any]:
-    """Process a Resend webhook/log event and auto-suppress bounces/complaints."""
-    ev_type = str(event_payload.get("type") or "").strip().lower()
+    """Process a Resend webhook/log event and auto-suppress bounces/complaints/unsubscribes."""
+    ev_type = str(event_payload.get("type") or event_payload.get("event_type") or "").strip().lower()
     data = event_payload.get("data") if isinstance(event_payload.get("data"), dict) else event_payload
     resend_id = _clean_str(data.get("email_id") or data.get("id"), 120)
     to_list = data.get("to") or []
@@ -630,16 +720,24 @@ def apply_resend_event(conn, event_payload: dict[str, Any]) -> dict[str, Any]:
     if not email:
         email = _clean_email(data.get("email"))
 
-    updated = {"event_type": ev_type, "resend_email_id": resend_id, "email": email, "suppressed": False}
+    updated = {"event_type": ev_type, "resend_email_id": resend_id, "email": email, "suppressed": False, "matched": False}
     with conn.cursor() as cur:
         delivery = None
         if resend_id:
             cur.execute("SELECT * FROM email_deliveries WHERE resend_email_id = %s LIMIT 1", (resend_id,))
             delivery = cur.fetchone()
-            if delivery and not email:
-                email = delivery["email"]
+            if delivery:
+                updated["matched"] = True
+                if not email:
+                    email = delivery["email"]
 
-        if ev_type in ("email.opened", "opened") and delivery:
+        if ev_type in ("email.delivered", "delivered") and delivery:
+            if delivery["status"] in ("queued", "retry"):
+                cur.execute(
+                    "UPDATE email_deliveries SET status = 'sent', sent_at = COALESCE(sent_at, NOW()), last_error = NULL WHERE id = %s",
+                    (delivery["id"],),
+                )
+        elif ev_type in ("email.opened", "opened") and delivery:
             if delivery["opened_at"] is None:
                 cur.execute("UPDATE email_deliveries SET opened_at = NOW() WHERE id = %s", (delivery["id"],))
                 cur.execute(
@@ -656,16 +754,17 @@ def apply_resend_event(conn, event_payload: dict[str, Any]) -> dict[str, Any]:
         elif ev_type in ("email.bounced", "bounced"):
             if delivery:
                 cur.execute(
-                    "UPDATE email_deliveries SET status = 'bounced', bounced_at = NOW() WHERE id = %s",
+                    "UPDATE email_deliveries SET status = 'bounced', bounced_at = COALESCE(bounced_at, NOW()) WHERE id = %s",
                     (delivery["id"],),
                 )
             if email:
                 cur.execute("UPDATE contacts SET bounced = TRUE, updated_at = NOW() WHERE email = %s", (email,))
+                cancel_pending_deliveries(conn, email, "bounced")
                 updated["suppressed"] = True
         elif ev_type in ("email.complained", "complained"):
             if delivery:
                 cur.execute(
-                    "UPDATE email_deliveries SET status = 'complained', complained_at = NOW() WHERE id = %s",
+                    "UPDATE email_deliveries SET status = 'complained', complained_at = COALESCE(complained_at, NOW()) WHERE id = %s",
                     (delivery["id"],),
                 )
             if email:
@@ -673,28 +772,53 @@ def apply_resend_event(conn, event_payload: dict[str, Any]) -> dict[str, Any]:
                     "UPDATE contacts SET complained = TRUE, unsubscribed = TRUE, updated_at = NOW() WHERE email = %s",
                     (email,),
                 )
+                cancel_pending_deliveries(conn, email, "complained")
                 updated["suppressed"] = True
         elif ev_type in ("email.unsubscribed", "unsubscribed", "unsubscribe"):
             if email:
                 cur.execute("UPDATE contacts SET unsubscribed = TRUE, updated_at = NOW() WHERE email = %s", (email,))
+                cancel_pending_deliveries(conn, email, "unsubscribed")
                 updated["suppressed"] = True
 
     return updated
 
 
+def replay_resend_events(conn) -> dict[str, Any]:
+    """Idempotently replay stored resend_event rows to hydrate delivery & contact metrics."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT payload FROM events WHERE event_type = 'resend_event' ORDER BY created_at ASC, event_id ASC"
+        )
+        rows = cur.fetchall()
+    by_type: dict[str, int] = {}
+    matched = 0
+    suppressed = 0
+    for r in rows:
+        payload = r.get("payload") or {}
+        if not isinstance(payload, dict):
+            continue
+        res = apply_resend_event(conn, payload)
+        et = res["event_type"] or "unknown"
+        by_type[et] = by_type.get(et, 0) + 1
+        if res["matched"]:
+            matched += 1
+        if res["suppressed"]:
+            suppressed += 1
+    return {"replayed": len(rows), "matched_deliveries": matched, "suppressed": suppressed, "by_type": by_type}
+
+
 def enqueue_dlq(conn, *, event_id: str, event_type: str, payload: dict[str, Any], error: str, delay_minutes: int = 5) -> None:
-    next_at = datetime.now(timezone.utc) + timedelta(minutes=delay_minutes)
     with conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO dead_letter_queue (event_id, event_type, payload, error, attempts, next_attempt_at)
-            VALUES (%s, %s, %s, %s, 1, %s)
+            VALUES (%s, %s, %s, %s, 1, NOW() + make_interval(mins => %s))
             ON CONFLICT (event_id) DO UPDATE SET
                 error = EXCLUDED.error,
                 attempts = dead_letter_queue.attempts + 1,
                 next_attempt_at = EXCLUDED.next_attempt_at
             """,
-            (str(event_id)[:250], str(event_type)[:100], Json(payload), str(error)[:1000], next_at),
+            (str(event_id)[:250], str(event_type)[:100], Json(payload), str(error)[:1000], int(delay_minutes)),
         )
 
 
@@ -742,22 +866,31 @@ def record_health_check(conn, *, ok: bool, metrics: dict[str, Any], remediations
 
 
 def seed_legacy_state(conn, studio_root: Path) -> dict[str, int]:
-    """Idempotently seed contacts/events from legacy studio JSON state files."""
+    """Idempotently seed legacy studio JSON rows without touching existing contacts.updated_at."""
     counts = {"lead_magnet_contacts": 0, "lead_magnet_events": 0, "drip_emails_seeded": 0}
     state_dir = studio_root / "state"
+
+    def _ensure_contact_no_churn(email: str, payload: dict[str, Any]) -> int:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, tags FROM contacts WHERE email = %s", (email,))
+            row = cur.fetchone()
+        if row is not None:
+            want_tags = set(payload.get("tags") or [])
+            have_tags = set(row.get("tags") or [])
+            if want_tags.issubset(have_tags):
+                return int(row["id"])
+        return int(upsert_contact(conn, {"email": email, **payload})["id"])
 
     lm_path = state_dir / "lead_magnet_intake.json"
     if lm_path.is_file():
         data = json.loads(lm_path.read_text(encoding="utf-8"))
-        subs = data.get("subscribers") or {}
-        for lm_id, rec in subs.items():
+        for lm_id, rec in (data.get("subscribers") or {}).items():
             if not isinstance(rec, dict) or not rec.get("email"):
                 continue
             email = _clean_email(rec.get("email"))
-            contact = upsert_contact(
-                conn,
+            _ensure_contact_no_churn(
+                email,
                 {
-                    "email": email,
                     "role": rec.get("role") or "unknown",
                     "zip_code": rec.get("zip_code"),
                     "landing_page": rec.get("source_page"),
@@ -777,21 +910,19 @@ def seed_legacy_state(conn, studio_root: Path) -> dict[str, int]:
                 payload=rec,
             ):
                 counts["lead_magnet_events"] += 1
-            # Keep contact referenced (no unused var)
-            _ = contact
 
     ed_path = state_dir / "email_drip_state.json"
     if ed_path.is_file():
         data = json.loads(ed_path.read_text(encoding="utf-8"))
-        sent_by_email = data.get("sent_by_email") or {}
-        for raw_email, steps in sent_by_email.items():
+        for raw_email, steps in (data.get("sent_by_email") or {}).items():
             email = _clean_email(raw_email)
             if not email or "@" not in email:
                 continue
-            contact = upsert_contact(conn, {"email": email, "tags": ["legacy_drip"]})
+            contact_id = _ensure_contact_no_churn(email, {"tags": ["legacy_drip"]})
             if isinstance(steps, dict):
                 with conn.cursor() as cur:
-                    for step_id, sent_ts in steps.items():
+                    for step_id, _sent_ts in steps.items():
+                        mapped = LEGACY_STEP_TO_CRM_STEP.get(str(step_id), str(step_id))
                         idem = f"legacy:{email}:{step_id}"
                         cur.execute(
                             """
@@ -802,7 +933,7 @@ def seed_legacy_state(conn, studio_root: Path) -> dict[str, int]:
                             VALUES (%s, %s, %s, %s, %s, %s, %s, 'sent', NOW())
                             ON CONFLICT (idempotency_key) DO NOTHING
                             """,
-                            (idem, contact["id"], email, "legacy", str(step_id), "v1", str(step_id)),
+                            (idem, contact_id, email, "legacy", mapped, "v1", str(step_id)),
                         )
                         counts["drip_emails_seeded"] += cur.rowcount
 
@@ -847,6 +978,8 @@ def funnel_health(conn) -> dict[str, Any]:
             SELECT
                 COUNT(*) FILTER (WHERE status = 'paid') AS paid_orders,
                 COUNT(*) FILTER (WHERE status = 'open') AS open_orders,
+                COUNT(*) FILTER (WHERE status = 'expired') AS expired_orders,
+                COUNT(*) FILTER (WHERE status = 'refunded') AS refunded_orders,
                 COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid'), 0) AS total_revenue_cents
             FROM orders
             """
@@ -885,6 +1018,8 @@ def funnel_health(conn) -> dict[str, Any]:
         "events": events_n,
         "paid_orders": int(ord_row["paid_orders"] or 0),
         "open_orders": int(ord_row["open_orders"] or 0),
+        "expired_orders": int(ord_row["expired_orders"] or 0),
+        "refunded_orders": int(ord_row["refunded_orders"] or 0),
         "total_revenue_cents": int(ord_row["total_revenue_cents"] or 0),
         "total_revenue_usd": round(int(ord_row["total_revenue_cents"] or 0) / 100.0, 2),
         "emails_sent": int(em_row["sent_n"] or 0),
@@ -950,23 +1085,26 @@ def ra_list(
     return rows, total
 
 
+def _pk_where(table: str, record_id: str) -> tuple[str, list[Any]] | None:
+    meta = RA_TABLES[table]
+    if table == "ab_variants":
+        parts = str(record_id).split("__", 2)
+        if len(parts) != 3:
+            return None
+        return "lane = %s AND step_id = %s AND variant_id = %s", parts
+    pk_val: Any = int(record_id) if meta["pk_type"] == "int" else str(record_id)
+    return f"{meta['pk']} = %s", [pk_val]
+
+
 def ra_get_one(conn, table: str, record_id: str) -> dict[str, Any] | None:
     if table not in RA_TABLES:
         raise KeyError(table)
-    meta = RA_TABLES[table]
+    clause = _pk_where(table, record_id)
+    if not clause:
+        return None
+    where_sql, params = clause
     with conn.cursor() as cur:
-        if table == "ab_variants":
-            parts = str(record_id).split("__", 2)
-            if len(parts) != 3:
-                return None
-            cur.execute(
-                "SELECT * FROM ab_variants WHERE lane = %s AND step_id = %s AND variant_id = %s",
-                tuple(parts),
-            )
-        else:
-            pk = meta["pk"]
-            val: Any = int(record_id) if meta["pk_type"] == "int" else str(record_id)
-            cur.execute(f"SELECT * FROM {table} WHERE {pk} = %s", (val,))
+        cur.execute(f"SELECT * FROM {table} WHERE {where_sql}", params)
         row = cur.fetchone()
     return _row_to_ra(table, dict(row)) if row else None
 
@@ -985,10 +1123,11 @@ def ra_create(conn, table: str, data: dict[str, Any]) -> dict[str, Any]:
     if not cols:
         raise ValueError("No writable fields supplied")
     vals = [Json(data[c]) if c in JSONB_FIELDS else data[c] for c in cols]
-    placeholders = ", ".join(["%s"] * len(cols))
-    col_sql = ", ".join(cols)
     with conn.cursor() as cur:
-        cur.execute(f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders}) RETURNING *", vals)
+        cur.execute(
+            f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) RETURNING *",
+            vals,
+        )
         row = dict(cur.fetchone())
     conn.commit()
     return _row_to_ra(table, row)
@@ -1003,24 +1142,16 @@ def ra_update(conn, table: str, record_id: str, data: dict[str, Any]) -> dict[st
     cols = [k for k in data.keys() if k in meta["writable"]]
     if not cols:
         return ra_get_one(conn, table, record_id)
+    clause = _pk_where(table, record_id)
+    if not clause:
+        return None
+    where_sql, pk_params = clause
     set_sql = ", ".join(f"{c} = %s" for c in cols)
-    vals = [Json(data[c]) if c in JSONB_FIELDS else data[c] for c in cols]
     if "updated_at" in meta["columns"]:
         set_sql += ", updated_at = NOW()"
-
+    vals = [Json(data[c]) if c in JSONB_FIELDS else data[c] for c in cols]
     with conn.cursor() as cur:
-        if table == "ab_variants":
-            parts = str(record_id).split("__", 2)
-            if len(parts) != 3:
-                return None
-            cur.execute(
-                f"UPDATE ab_variants SET {set_sql} WHERE lane = %s AND step_id = %s AND variant_id = %s RETURNING *",
-                vals + parts,
-            )
-        else:
-            pk = meta["pk"]
-            pk_val: Any = int(record_id) if meta["pk_type"] == "int" else str(record_id)
-            cur.execute(f"UPDATE {table} SET {set_sql} WHERE {pk} = %s RETURNING *", vals + [pk_val])
+        cur.execute(f"UPDATE {table} SET {set_sql} WHERE {where_sql} RETURNING *", vals + pk_params)
         row = cur.fetchone()
     conn.commit()
     return _row_to_ra(table, dict(row)) if row else None
@@ -1029,22 +1160,14 @@ def ra_update(conn, table: str, record_id: str, data: dict[str, Any]) -> dict[st
 def ra_delete(conn, table: str, record_id: str) -> dict[str, Any] | None:
     if table not in RA_TABLES:
         raise KeyError(table)
-    meta = RA_TABLES[table]
-    if not meta["writable"]:
+    if not RA_TABLES[table]["writable"]:
         raise PermissionError(f"Table {table} is read-only")
-    existing = ra_get_one(conn, table, record_id)
-    if not existing:
+    clause = _pk_where(table, record_id)
+    if not clause:
         return None
+    where_sql, pk_params = clause
     with conn.cursor() as cur:
-        if table == "ab_variants":
-            parts = str(record_id).split("__", 2)
-            cur.execute(
-                "DELETE FROM ab_variants WHERE lane = %s AND step_id = %s AND variant_id = %s",
-                tuple(parts),
-            )
-        else:
-            pk = meta["pk"]
-            pk_val: Any = int(record_id) if meta["pk_type"] == "int" else str(record_id)
-            cur.execute(f"DELETE FROM {table} WHERE {pk} = %s", (pk_val,))
+        cur.execute(f"DELETE FROM {table} WHERE {where_sql} RETURNING *", pk_params)
+        row = cur.fetchone()
     conn.commit()
-    return existing
+    return _row_to_ra(table, dict(row)) if row else None
