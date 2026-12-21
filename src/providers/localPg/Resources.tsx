@@ -156,7 +156,9 @@ function makeTableList(
 
 export const ContactsList = makeTableList("Contacts", [
   { key: "email", label: "Email" },
+  { key: "lifecycle_status", label: "Status" },
   { key: "name", label: "Name" },
+  { key: "company", label: "Company" },
   { key: "role", label: "Role" },
   { key: "why_motivation", label: "Why" },
   { key: "zip_code", label: "ZIP" },

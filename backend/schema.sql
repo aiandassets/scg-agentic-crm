@@ -26,13 +26,17 @@ CREATE TABLE IF NOT EXISTS contacts (
     complained BOOLEAN NOT NULL DEFAULT FALSE,
     owned_products JSONB NOT NULL DEFAULT '[]'::jsonb,
     tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    lifecycle_status TEXT NOT NULL DEFAULT 'new_lead',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS lifecycle_status TEXT NOT NULL DEFAULT 'new_lead';
+
 CREATE INDEX IF NOT EXISTS idx_contacts_role ON contacts (role);
 CREATE INDEX IF NOT EXISTS idx_contacts_first_video_id ON contacts (first_video_id);
 CREATE INDEX IF NOT EXISTS idx_contacts_state_code ON contacts (state_code);
+CREATE INDEX IF NOT EXISTS idx_contacts_lifecycle_status ON contacts (lifecycle_status);
 CREATE INDEX IF NOT EXISTS idx_contacts_created_at ON contacts (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS deals (

@@ -390,5 +390,60 @@ class TestPostgresAndServer(unittest.TestCase):
             ra_delete(conn, "contacts", str(contact_id))
 
 
+class TestDailyHygieneAndStatuses(unittest.TestCase):
+    def test_spam_quarantine_dedup_merge_and_lifecycle_statuses(self) -> None:
+        from crm_daily_hygiene import (
+            compute_lifecycle_status,
+            dedup_and_merge_contacts,
+            is_spam_or_synthetic,
+            quarantine_and_update_statuses,
+        )
+
+        self.assertTrue(is_spam_or_synthetic("alahuv.o.h.ep.i.765@gmail.com"))
+        self.assertFalse(is_spam_or_synthetic("brett.schick@gmail.com"))
+        self.assertEqual(
+            compute_lifecycle_status({"email": "a@b.com", "owned_products": ["SCG-VOICE"]}, deals=[], orders=[], deliveries=[]),
+            "vip_retainer",
+        )
+        self.assertEqual(
+            compute_lifecycle_status({"email": "a@b.com", "owned_products": ["blueprint_29"]}, deals=[], orders=[], deliveries=[]),
+            "customer",
+        )
+        self.assertEqual(
+            compute_lifecycle_status({"email": "a@b.com", "role": "sponsor"}, deals=[{"pipeline": "sponsors", "stage": "contacted"}], orders=[], deliveries=[]),
+            "sponsor_contacted",
+        )
+
+        cfg = load_config()
+        pfx = f"hyg_{uuid.uuid4().hex[:6]}"
+        with connect(cfg) as conn:
+            ensure_schema(conn)
+            c1 = upsert_contact(conn, {"email": f"{pfx}.user@gmail.com", "name": "Dup One", "role": "contractor"})
+            c2 = upsert_contact(conn, {"email": f"{pfx}user@gmail.com", "phone": "302-555-0100", "role": "contractor", "tags": ["merged_tag"]})
+            spam_c = upsert_contact(conn, {"email": f"a.b.c.d.e.{pfx}@gmail.com", "role": "unknown"})
+            try:
+                merged = dedup_and_merge_contacts(conn, dry_run=False)
+                self.assertGreaterEqual(merged, 1)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT phone, tags FROM contacts WHERE id = %s", (c1["id"],))
+                    kept = cur.fetchone()
+                    self.assertEqual(kept["phone"], "302-555-0100")
+                    self.assertIn("merged_tag", kept["tags"])
+                    cur.execute("SELECT COUNT(*) AS n FROM contacts WHERE id = %s", (c2["id"],))
+                    self.assertEqual(cur.fetchone()["n"], 0)
+                qres = quarantine_and_update_statuses(conn, dry_run=False)
+                self.assertGreaterEqual(qres["total_contacts"], 2)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT lifecycle_status, bounced, unsubscribed FROM contacts WHERE id = %s", (spam_c["id"],))
+                    sr = cur.fetchone()
+                    self.assertEqual(sr["lifecycle_status"], "spam_blocked")
+                    self.assertTrue(sr["bounced"])
+                    self.assertTrue(sr["unsubscribed"])
+            finally:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM contacts WHERE id IN (%s, %s, %s)", (c1["id"], c2["id"], spam_c["id"]))
+                conn.commit()
+
+
 if __name__ == "__main__":
     unittest.main()

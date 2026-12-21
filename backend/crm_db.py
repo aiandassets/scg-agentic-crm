@@ -29,7 +29,7 @@ RA_TABLES: dict[str, dict[str, Any]] = {
             "first_utm_campaign", "first_utm_content", "first_video_id",
             "first_landing_page", "first_referrer", "last_utm_source",
             "last_video_id", "unsubscribed", "bounced", "complained",
-            "owned_products", "tags", "created_at", "updated_at",
+            "owned_products", "tags", "lifecycle_status", "created_at", "updated_at",
         },
         "writable": {
             "email", "name", "phone", "company", "role", "why_motivation",
@@ -37,9 +37,9 @@ RA_TABLES: dict[str, dict[str, Any]] = {
             "first_utm_campaign", "first_utm_content", "first_video_id",
             "first_landing_page", "first_referrer", "last_utm_source",
             "last_video_id", "unsubscribed", "bounced", "complained",
-            "owned_products", "tags",
+            "owned_products", "tags", "lifecycle_status",
         },
-        "search_cols": ("email", "name", "company", "first_video_id", "zip_code", "why_motivation"),
+        "search_cols": ("email", "name", "company", "lifecycle_status", "first_video_id", "zip_code", "why_motivation"),
         "default_sort": "created_at",
     },
     "deals": {
@@ -872,10 +872,15 @@ def funnel_health(conn) -> dict[str, Any]:
         ab_rows = [dict(x) for x in cur.fetchall()]
         cur.execute("SELECT checked_at, ok, metrics, remediations FROM health_checks ORDER BY id DESC LIMIT 1")
         hc = cur.fetchone()
+        cur.execute(
+            "SELECT lifecycle_status, COUNT(*) AS n FROM contacts GROUP BY lifecycle_status ORDER BY lifecycle_status"
+        )
+        status_counts = {str(r["lifecycle_status"]): int(r["n"]) for r in cur.fetchall()}
 
     return {
         "contacts": contacts_n,
         "suppressed_contacts": suppressed_n,
+        "status_counts": status_counts,
         "deals": deals_n,
         "events": events_n,
         "paid_orders": int(ord_row["paid_orders"] or 0),
