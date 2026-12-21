@@ -183,7 +183,7 @@ def ingest_event(conn, event_type: str, payload: dict[str, Any], *, source: str 
             or payload.get("session_id")
             or payload.get("id")
         )
-        email = payload.get("email") or payload.get("customer_email")
+        email = payload.get("email") or payload.get("customer_email") or payload.get("buyer_email")
         if isinstance(payload.get("customer_details"), dict):
             email = email or payload["customer_details"].get("email")
         ev_id = stable_event_id(
@@ -192,14 +192,22 @@ def ingest_event(conn, event_type: str, payload: dict[str, Any], *, source: str 
             payload.get("event_id") or f"{session_id}:{payload.get('status') or kind}",
         )
         is_new = record_event(conn, event_id=ev_id, event_type=kind.replace("-", "_"), source=source, contact_email=email, payload=payload)
+        if not email:
+            # Privacy-clean Vercel fulfillment log (buyer_email_sha256 only); Stripe API sync supplies full order email.
+            return {"event_id": ev_id, "duplicate": not is_new, "stripe_session_id": session_id, "order_deferred_no_email": True}
         raw_products = payload.get("product_keys") or payload.get("sku") or payload.get("product_key") or []
         if isinstance(raw_products, str):
             product_keys = [p.strip() for p in raw_products.split(",") if p.strip()]
         else:
             product_keys = [str(p).strip() for p in raw_products if str(p).strip()]
-        status = str(payload.get("status") or ("open" if kind == "abandoned-checkout" else "paid")).lower()
+        if not product_keys and isinstance(payload.get("metadata"), dict) and payload["metadata"].get("sku"):
+            product_keys = [str(payload["metadata"]["sku"]).strip()]
+        status = str(payload.get("status") or ("expired" if kind == "abandoned-checkout" else "paid")).lower()
         if status in ("complete", "succeeded"):
             status = "paid"
+        is_test_mode = payload.get("livemode") is False
+        if is_test_mode and not status.startswith("test_"):
+            status = f"test_{status}"
         order = upsert_order(
             conn,
             {
@@ -211,13 +219,13 @@ def ingest_event(conn, event_type: str, payload: dict[str, Any], *, source: str 
                 "mode": payload.get("mode") or "payment",
                 "subscription_id": payload.get("subscription_id") or payload.get("subscription"),
                 "status": status,
-                "utm_source": attr.get("utm_source"),
-                "utm_campaign": attr.get("utm_campaign"),
-                "video_id": attr.get("video_id"),
+                "utm_source": attr.get("utm_source") or (payload.get("metadata") or {}).get("utm_source"),
+                "utm_campaign": attr.get("utm_campaign") or (payload.get("metadata") or {}).get("utm_campaign"),
+                "video_id": attr.get("video_id") or (payload.get("metadata") or {}).get("video_id"),
                 "recovery_url": payload.get("recovery_url") or payload.get("url"),
             },
         )
-        if status == "paid" and order.get("contact_id"):
+        if status == "paid" and not is_test_mode and order.get("contact_id"):
             upsert_deal(
                 conn,
                 contact_id=order["contact_id"],
