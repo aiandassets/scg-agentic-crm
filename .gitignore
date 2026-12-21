@@ -58,4 +58,12 @@ node_modules/
 /playwright/.auth/
 
 *.lock
+logs/
+.venv/
+__pycache__/
+*.pyc
+.env.*
+!.env.demo
+!.env.development
+!.env.e2e
  

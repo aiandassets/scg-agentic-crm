@@ -1,36 +1,38 @@
-import { CRM } from "@/components/atomic-crm/root/CRM";
+import { Resource } from "ra-core";
+import { Admin } from "@/components/admin/admin";
+import { localAuthProvider } from "@/providers/localPg/authProvider";
+import { localPgDataProvider } from "@/providers/localPg/dataProvider";
+import { RevenueDashboard } from "@/providers/localPg/RevenueDashboard";
+import { ScgLayout } from "@/providers/localPg/ScgLayout";
+import {
+  AbVariantsList,
+  ContactsList,
+  DealsList,
+  EmailDeliveriesList,
+  EventsList,
+  OrdersList,
+} from "@/providers/localPg/Resources";
 
 /**
- * Application entry point
- *
- * Customize Atomic CRM by passing props to the CRM component:
- *  - companySectors
- *  - darkTheme
- *  - dealCategories
- *  - dealPipelineStatuses
- *  - dealStages
- *  - lightTheme
- *  - darkModeLogo / lightModeLogo
- *  - noteStatuses
- *  - taskTypes
- *  - title
- * ... as well as all the props accepted by shadcn-admin-kit's <Admin> component.
- *
- * Logos must be an imported asset, an absolute URL, or a data URI — never a
- * route-relative path like "./img/logo.png", which breaks on nested routes.
- *
- * @example
- * import logoDark from "./logo-dark.svg";
- * import logoLight from "./logo-light.svg";
- *
- * const App = () => (
- *    <CRM
- *       darkModeLogo={logoDark}
- *       lightModeLogo={logoLight}
- *       title="Acme CRM"
- *    />
- * );
+ * SCG Agentic CRM — Forked from marmelab/atomic-crm (MIT License).
+ * Powered by local PostgreSQL 17 REST API (/v1/ra/*) over Tailscale serve.
  */
-const App = () => <CRM />;
+const App = () => (
+  <Admin
+    title="SCG Agentic CRM"
+    dataProvider={localPgDataProvider}
+    authProvider={localAuthProvider}
+    layout={ScgLayout}
+    dashboard={RevenueDashboard}
+    disableTelemetry
+  >
+    <Resource name="contacts" list={ContactsList} />
+    <Resource name="deals" list={DealsList} />
+    <Resource name="orders" list={OrdersList} />
+    <Resource name="email_deliveries" list={EmailDeliveriesList} />
+    <Resource name="ab_variants" list={AbVariantsList} />
+    <Resource name="events" list={EventsList} />
+  </Admin>
+);
 
 export default App;
