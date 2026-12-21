@@ -438,6 +438,16 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
         cur.execute("SELECT idempotency_key FROM email_deliveries")
         existing_keys = {r["idempotency_key"] for r in cur.fetchall()}
 
+        cur.execute(
+            """
+            SELECT DISTINCT contact_id, step_id
+            FROM email_deliveries
+            WHERE lane = 'abandoned_checkout'
+              AND created_at >= NOW() - INTERVAL '7 days'
+            """
+        )
+        recent_ab_steps = {(r["contact_id"], r["step_id"]) for r in cur.fetchall()}
+
     ab_steps = [s for s in DRIP_STEPS if s.lane == "abandoned_checkout"]
     for order in ab_orders:
         pkeys = order.get("product_keys") or []
@@ -447,7 +457,8 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
         age_hours = (now - order["created_at"]).total_seconds() / 3600.0
         for step in ab_steps:
             idem = f"ab:{order['stripe_session_id']}:{step.step_id}"
-            if idem in existing_keys or age_hours < step.delay_hours:
+            cd_key = (order["cid"], step.step_id)
+            if idem in existing_keys or cd_key in recent_ab_steps or age_hours < step.delay_hours:
                 continue
             due_items.append({
                 "mode": "new",
@@ -463,6 +474,7 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
                 "recovery_url": order.get("recovery_url"),
             })
             existing_keys.add(idem)
+            recent_ab_steps.add(cd_key)
             break
 
     steps_by_lane: dict[str, list[Any]] = {}
