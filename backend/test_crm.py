@@ -148,6 +148,34 @@ class TestMarkerParser(unittest.TestCase):
             ],
         )
 
+    def test_parse_vercel_cli_nested_data_message_envelope(self) -> None:
+        lines = [
+            json.dumps({
+                "type": "log",
+                "data": {
+                    "timestamp": "2026-12-21T16:10:00.000Z",
+                    "message": '[SEALCOAT_LEAD_MAGNET] {"lead_magnet_id":"lm_3a74a5c745dc","email":"lead@example.com","role":"contractor","why_motivation":"More time freedom and control of my schedule","video_id":"LZFb3gsQvcw"}',
+                },
+            }),
+            json.dumps({
+                "type": "log",
+                "data": {
+                    "timestamp": "2026-12-21T16:10:05.000Z",
+                    "message": '[SEALCOAT_AI_WAITLIST] {"waitlist_id":"scgw_02db8365a9c2","email":"waitlist@example.com","packages":["SCG-FULL-AI-STACK"]}',
+                },
+            }),
+            json.dumps({
+                "type": "log",
+                "stdout": '[SEALCOAT_QUOTE_LEAD] {"lead_id":"ql_99","email":"q@example.com","zip_code":"19901"}',
+            }),
+        ]
+        parsed = parse_marker_lines("\n".join(lines))
+        self.assertEqual([p[0] for p in parsed], ["lead-magnet", "ai-waitlist", "quote-lead"])
+        self.assertEqual(parsed[0][1]["lead_magnet_id"], "lm_3a74a5c745dc")
+        self.assertEqual(parsed[0][1]["why_motivation"], "More time freedom and control of my schedule")
+        self.assertEqual(parsed[0][1]["video_id"], "LZFb3gsQvcw")
+        self.assertEqual(parsed[1][1]["waitlist_id"], "scgw_02db8365a9c2")
+
 
 class TestPostgresAndServer(unittest.TestCase):
     @classmethod

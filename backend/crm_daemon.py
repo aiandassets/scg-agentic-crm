@@ -87,9 +87,20 @@ def parse_marker_lines(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
         try:
             wrapper = json.loads(line)
             if isinstance(wrapper, dict):
-                msg = wrapper.get("message") or wrapper.get("text") or ""
-                if isinstance(msg, str) and msg:
-                    scan_text(msg)
+                candidates: list[str] = []
+                data_obj = wrapper.get("data")
+                if isinstance(data_obj, dict):
+                    for field in ("message", "text", "log", "stdout"):
+                        val = data_obj.get(field)
+                        if isinstance(val, str) and val:
+                            candidates.append(val)
+                for field in ("message", "text", "log", "stdout"):
+                    val = wrapper.get(field)
+                    if isinstance(val, str) and val:
+                        candidates.append(val)
+                if candidates:
+                    for text in candidates:
+                        scan_text(text)
                     continue
         except json.JSONDecodeError:
             pass
