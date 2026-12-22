@@ -60,9 +60,11 @@ ALLOWED_ORIGINS = frozenset({
     "http://localhost:8787",
     "https://bretts-mac-studio.tail3af61f.ts.net",
 })
-ALLOWED_HOSTNAMES = frozenset({
+LOCAL_HOSTNAMES = frozenset({
     "127.0.0.1",
     "localhost",
+})
+TAILNET_HOSTNAMES = frozenset({
     "bretts-mac-studio.tail3af61f.ts.net",
 })
 
@@ -97,20 +99,22 @@ def verify_ingest_auth(headers, raw_body: bytes, cfg: dict[str, Any]) -> bool:
 
 
 def check_local_api_auth(headers, cfg: dict[str, Any]) -> tuple[bool, str]:
-    """Reject foreign browser origins and require Bearer token or same-origin local access."""
+    """Reject foreign browser origins and require Bearer token on any tunneled/remote access."""
     origin = (headers.get("Origin") or "").strip().rstrip("/")
     if origin and origin not in ALLOWED_ORIGINS:
         return False, "Forbidden origin"
     if _bearer_matches(headers, str(cfg.get("crm_api_token") or ""), str(cfg.get("ingest_token") or "")):
         return True, ""
+    if (headers.get("Tailscale-Funnel-Request") or "").strip() or (headers.get("CF-Connecting-IP") or "").strip():
+        return False, "Bearer authorization required for tunneled requests"
     sec_fetch = (headers.get("Sec-Fetch-Site") or "").strip().lower()
     if sec_fetch and sec_fetch not in ("same-origin", "none"):
         return False, "Cross-site request forbidden"
-    if origin in ALLOWED_ORIGINS:
-        return True, ""
     raw_host = (headers.get("Host") or "").strip()
     hostname = raw_host.split(":", 1)[0].strip("[]").lower() if raw_host else ""
-    if hostname in ALLOWED_HOSTNAMES:
+    if hostname in LOCAL_HOSTNAMES:
+        return True, ""
+    if hostname in TAILNET_HOSTNAMES and bool((headers.get("Tailscale-User-Login") or "").strip()):
         return True, ""
     return False, "Authorization required"
 

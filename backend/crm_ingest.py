@@ -158,12 +158,19 @@ def ingest_event(
             return {"event_id": ev_id, "duplicate": not is_new, "skipped": "missing_email"}
         svc = str(payload.get("service_type") or "").strip().lower()
         market_slug = str(payload.get("market_slug") or "").strip().lower()[:80]
-        is_comm = svc == "commercial_parking_lot"
-        tags = ["quote_lead"] + ([f"service:{svc}"] if svc else []) + ([f"market:{market_slug}"] if market_slug else [])
+        lead_role = str(payload.get("lead_role") or payload.get("role") or "").strip().lower()
+        is_comm = (
+            svc == "commercial_parking_lot"
+            or ("commercial" in svc)
+            or ("striping" in svc)
+            or (lead_role in ("commercial", "commercial_pm"))
+            or bool(str(payload.get("property_name") or "").strip())
+        )
+        tags = ["quote_lead"] + (["commercial_pm"] if is_comm else []) + ([f"service:{svc}"] if svc else []) + ([f"market:{market_slug}"] if market_slug else [])
         contact = upsert_contact(conn, {
-            "email": email, "name": payload.get("name"), "phone": payload.get("phone"),
+            "email": email, "name": payload.get("name") or payload.get("full_name"), "phone": payload.get("phone"),
             "company": payload.get("property_name") or payload.get("company") if is_comm else payload.get("company"),
-            "role": payload.get("role") or "homeowner",
+            "role": "commercial_pm" if is_comm else (lead_role or "homeowner"),
             "zip_code": payload.get("zip5") or payload.get("zip_code") or payload.get("zip"),
             "state_code": payload.get("state_code") or payload.get("state"),
             "tags": tags, **attr,
@@ -273,6 +280,17 @@ def ingest_event(
             },
         )
         effective_products = list(order.get("product_keys") or product_keys)
+        if raw_status == "expired" and not is_test_mode and payload.get("recovery_email_sent") is True and order.get("contact_id"):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO email_deliveries (
+                        idempotency_key, contact_id, email, lane, step_id, variant_id, subject, status, sent_at
+                    ) VALUES (%s, %s, %s, 'abandoned_checkout', 'ab_hr1', 'stripe_webhook', 'Finish your checkout', 'sent', NOW())
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    """,
+                    (f"ab:{sid_str}:ab_hr1", order["contact_id"], str(email).strip().lower()),
+                )
         if order.get("contact_id") and not is_test_mode and raw_status in ("paid", "refunded", "disputed", "canceled"):
             is_ai = owns_any_ai_stack(effective_products)
             is_paid = raw_status == "paid"

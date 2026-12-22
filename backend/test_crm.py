@@ -758,5 +758,129 @@ class TestDailyHygieneAndStatuses(unittest.TestCase):
                 conn.commit()
 
 
+class TestSixBugFixesRegression(unittest.TestCase):
+    def test_funnel_header_requires_bearer_commercial_role_and_ab_dedup(self) -> None:
+        from crm_daemon import _eligible_lanes_for_contact
+        from crm_server import check_local_api_auth
+
+        cfg = load_config()
+        # Tailscale Funnel public header must NEVER bypass auth even on known hostname
+        ok_no_auth, _ = check_local_api_auth(
+            {"Host": "bretts-mac-studio.tail3af61f.ts.net", "Tailscale-Funnel-Request": "?1"},
+            cfg,
+        )
+        self.assertFalse(ok_no_auth)
+        ok_host_only, _ = check_local_api_auth({"Host": "bretts-mac-studio.tail3af61f.ts.net"}, cfg)
+        self.assertFalse(ok_host_only)
+        ok_spoof_origin, _ = check_local_api_auth(
+            {"Host": "evil.example", "Origin": "https://bretts-mac-studio.tail3af61f.ts.net"},
+            cfg,
+        )
+        self.assertFalse(ok_spoof_origin)
+        ok_tailnet_serve, _ = check_local_api_auth(
+            {"Host": "bretts-mac-studio.tail3af61f.ts.net", "Tailscale-User-Login": "brett@premiumpin.com"},
+            cfg,
+        )
+        self.assertTrue(ok_tailnet_serve)
+        ok_bearer, _ = check_local_api_auth(
+            {
+                "Host": "bretts-mac-studio.tail3af61f.ts.net",
+                "Tailscale-Funnel-Request": "?1",
+                "Authorization": f"Bearer {cfg['crm_api_token']}",
+            },
+            cfg,
+        )
+        self.assertTrue(ok_bearer)
+
+        # Commercial / striping quote leads keep full_name, role=commercial_pm, and never enter homeowner DIY drip
+        pfx = f"fix_{uuid.uuid4().hex[:6]}"
+        em_comm = f"{pfx}_comm@example.invalid"
+        em_ab_live = f"{pfx}_ab_live@example.invalid"
+        em_ab_test = f"{pfx}_ab_test@example.invalid"
+        sid_ab_live = f"cs_live_ab_{pfx}"
+        sid_ab_test = f"cs_test_ab_{pfx}"
+        with connect(cfg) as conn:
+            ensure_schema(conn)
+            try:
+                res_comm = ingest_event(
+                    conn,
+                    "quote-lead",
+                    {
+                        "lead_id": f"lead_{pfx}",
+                        "email": em_comm,
+                        "full_name": "Jordan PM",
+                        "service_type": "parking_lot_striping",
+                        "zip5": "30301",
+                    },
+                    source="test",
+                )
+                with conn.cursor() as cur:
+                    cur.execute("SELECT name, role, tags FROM contacts WHERE id = %s", (res_comm["contact_id"],))
+                    crow = dict(cur.fetchone())
+                self.assertEqual(crow["name"], "Jordan PM")
+                self.assertEqual(crow["role"], "commercial_pm")
+                self.assertIn("commercial_pm", crow["tags"])
+                self.assertNotIn("homeowner", [ln for ln, _, _ in _eligible_lanes_for_contact(crow)])
+
+                # Legacy mis-tagged homeowner with commercial_pm or commercial tag stays out of homeowner DIY lane
+                self.assertNotIn(
+                    "homeowner",
+                    [ln for ln, _, _ in _eligible_lanes_for_contact({"role": "homeowner", "tags": ["service:commercial_parking_lot"]})],
+                )
+                self.assertNotIn(
+                    "homeowner",
+                    [ln for ln, _, _ in _eligible_lanes_for_contact({"role": "homeowner", "tags": ["commercial_pm"]})],
+                )
+
+                # Live checkout.session.expired with recovery_email_sent=True records ab:<sid>:ab_hr1 as sent
+                ingest_event(
+                    conn,
+                    "stripe-event",
+                    {
+                        "event_id": f"evt_exp_live_{pfx}",
+                        "event_type": "checkout.session.expired",
+                        "session_id": sid_ab_live,
+                        "livemode": True,
+                        "buyer_email": em_ab_live,
+                        "recovery_email_sent": True,
+                        "recovery_url": "https://checkout.stripe.com/recover/live",
+                    },
+                    source="test",
+                )
+                # Test-mode expired session must NOT pollute email_deliveries
+                ingest_event(
+                    conn,
+                    "stripe-event",
+                    {
+                        "event_id": f"evt_exp_test_{pfx}",
+                        "event_type": "checkout.session.expired",
+                        "session_id": sid_ab_test,
+                        "livemode": False,
+                        "buyer_email": em_ab_test,
+                        "recovery_email_sent": True,
+                        "recovery_url": "https://checkout.stripe.com/recover/test",
+                    },
+                    source="test",
+                )
+                with conn.cursor() as cur:
+                    cur.execute("SELECT status FROM email_deliveries WHERE idempotency_key = %s", (f"ab:{sid_ab_live}:ab_hr1",))
+                    d_live = cur.fetchone()
+                    cur.execute("SELECT status FROM email_deliveries WHERE idempotency_key = %s", (f"ab:{sid_ab_test}:ab_hr1",))
+                    d_test = cur.fetchone()
+                self.assertIsNotNone(d_live)
+                self.assertEqual(d_live["status"], "sent")
+                self.assertIsNone(d_test)
+            finally:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM email_deliveries WHERE email IN (%s, %s, %s)", (em_comm, em_ab_live, em_ab_test))
+                    cur.execute("DELETE FROM orders WHERE stripe_session_id IN (%s, %s)", (sid_ab_live, sid_ab_test))
+                    cur.execute(
+                        "DELETE FROM events WHERE event_id IN (%s, %s, %s)",
+                        (f"quote_lead:lead_{pfx}", f"stripe:evt_exp_live_{pfx}", f"stripe:evt_exp_test_{pfx}"),
+                    )
+                    cur.execute("DELETE FROM contacts WHERE email IN (%s, %s, %s)", (em_comm, em_ab_live, em_ab_test))
+                conn.commit()
+
+
 if __name__ == "__main__":
     unittest.main()

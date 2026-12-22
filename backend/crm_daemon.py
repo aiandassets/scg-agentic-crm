@@ -311,7 +311,7 @@ def _eligible_lanes_for_contact(contact: dict[str, Any]) -> list[tuple[str, str 
     tags = set(contact.get("tags") or [])
     owned = contact.get("owned_products") or []
     lanes: list[tuple[str, str | None, str | None]] = []
-    if role == "homeowner":
+    if role == "homeowner" and "commercial_pm" not in tags and "service:commercial_parking_lot" not in tags and "service:parking_lot_striping" not in tags:
         lanes.append(("homeowner", None, None))
     elif role == "contractor":
         lanes.append(("contractor", None, None))
@@ -448,12 +448,13 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
         ab_orders = [dict(r) for r in cur.fetchall()]
         recovery_by_sid = {o["stripe_session_id"]: o.get("recovery_url") for o in ab_orders if o.get("recovery_url")}
         sku_by_sid = {o["stripe_session_id"]: (o["product_keys"][0] if o.get("product_keys") else "blueprint_29") for o in ab_orders}
-        cur.execute("SELECT * FROM contacts WHERE NOT (unsubscribed OR bounced OR complained) ORDER BY created_at ASC LIMIT 500")
-        contacts = [dict(r) for r in cur.fetchall()]
-        cur.execute("SELECT idempotency_key FROM email_deliveries")
-        existing_keys = {r["idempotency_key"] for r in cur.fetchall()}
         cur.execute("SELECT DISTINCT contact_id, step_id FROM email_deliveries WHERE lane = 'abandoned_checkout' AND created_at >= NOW() - INTERVAL '7 days'")
         recent_ab_steps = {(r["contact_id"], r["step_id"]) for r in cur.fetchall()}
+        ab_idem_candidates = [f"ab:{o['stripe_session_id']}:{s.step_id}" for o in ab_orders for s in DRIP_STEPS if s.lane == "abandoned_checkout"]
+        ab_existing_keys: set[str] = set()
+        if ab_idem_candidates:
+            cur.execute("SELECT idempotency_key FROM email_deliveries WHERE idempotency_key = ANY(%s)", (ab_idem_candidates,))
+            ab_existing_keys = {r["idempotency_key"] for r in cur.fetchall()}
 
     for row in retry_rows:
         sid = row["idempotency_key"].split(":", 2)[1] if (row["lane"] == "abandoned_checkout" and row["idempotency_key"].startswith("ab:")) else ""
@@ -477,7 +478,7 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
         for step in ab_steps:
             idem = f"ab:{order['stripe_session_id']}:{step.step_id}"
             cd_key = (order["cid"], step.step_id)
-            if idem in existing_keys or cd_key in recent_ab_steps or age_hours < step.delay_hours:
+            if idem in ab_existing_keys or cd_key in recent_ab_steps or age_hours < step.delay_hours:
                 continue
             due_items.append({
                 "mode": "new", "idempotency_key": idem, "contact_id": order["cid"], "email": order["email"],
@@ -485,7 +486,7 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
                 "owned_products": order.get("owned_products") or [], "lane": "abandoned_checkout",
                 "step_id": step.step_id, "sku": pkeys[0] if pkeys else "blueprint_29", "recovery_url": order.get("recovery_url"),
             })
-            existing_keys.add(idem)
+            ab_existing_keys.add(idem)
             recent_ab_steps.add(cd_key)
             break
 
@@ -493,20 +494,40 @@ def run_drip_scheduler(conn, cfg: dict[str, Any], *, dry_run: bool = False, max_
     for s in DRIP_STEPS:
         if s.lane != "abandoned_checkout":
             steps_by_lane.setdefault(s.lane, []).append(s)
-    for contact in contacts:
-        age_hours = (now - contact["created_at"]).total_seconds() / 3600.0
-        for lane, sku_hint, rec_url in _eligible_lanes_for_contact(contact):
-            for step in steps_by_lane.get(lane, []):
-                idem = f"{lane}:{contact['id']}:{step.step_id}"
-                if age_hours < step.delay_hours or _is_step_already_sent(existing_keys, idem, contact["email"], step.step_id):
-                    continue
-                due_items.append({
-                    "mode": "new", "idempotency_key": idem, "contact_id": contact["id"], "email": contact["email"],
-                    "contact_name": contact.get("name"), "why_motivation": contact.get("why_motivation"),
-                    "owned_products": contact.get("owned_products") or [], "lane": lane, "step_id": step.step_id,
-                    "sku": sku_hint, "recovery_url": rec_url,
-                })
-                existing_keys.add(idem)
+    last_id = 0
+    while len(due_items) < max_sends:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM contacts WHERE NOT (unsubscribed OR bounced OR complained) AND id > %s ORDER BY id ASC LIMIT 500",
+                (last_id,),
+            )
+            batch = [dict(r) for r in cur.fetchall()]
+            if not batch:
+                break
+            last_id = int(batch[-1]["id"])
+            batch_cids = [int(c["id"]) for c in batch]
+            batch_emails = [str(c["email"]).strip().lower() for c in batch if c.get("email")]
+            cur.execute(
+                "SELECT idempotency_key FROM email_deliveries WHERE contact_id = ANY(%s) OR lower(email) = ANY(%s)",
+                (batch_cids, batch_emails),
+            )
+            batch_keys = {r["idempotency_key"] for r in cur.fetchall()}
+        for contact in batch:
+            age_hours = (now - contact["created_at"]).total_seconds() / 3600.0
+            for lane, sku_hint, rec_url in _eligible_lanes_for_contact(contact):
+                for step in steps_by_lane.get(lane, []):
+                    idem = f"{lane}:{contact['id']}:{step.step_id}"
+                    if age_hours < step.delay_hours or _is_step_already_sent(batch_keys, idem, contact["email"], step.step_id):
+                        continue
+                    due_items.append({
+                        "mode": "new", "idempotency_key": idem, "contact_id": contact["id"], "email": contact["email"],
+                        "contact_name": contact.get("name"), "why_motivation": contact.get("why_motivation"),
+                        "owned_products": contact.get("owned_products") or [], "lane": lane, "step_id": step.step_id,
+                        "sku": sku_hint, "recovery_url": rec_url,
+                    })
+                    batch_keys.add(idem)
+                    break
+            if len(due_items) >= max_sends:
                 break
 
     for item in due_items[:max_sends]:
