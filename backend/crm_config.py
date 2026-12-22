@@ -84,6 +84,7 @@ def load_config(env_path: Path | None = None) -> dict[str, Any]:
             stripe_restricted_key = ""
 
     ingest_token = get("SCG_CRM_INGEST_TOKEN", "").strip()
+    cloud_drain_token = get("SCG_CLOUD_DRAIN_TOKEN", ingest_token).strip()
     return {
         "crm_root": CRM_ROOT,
         "studio_root": studio_root,
@@ -97,6 +98,8 @@ def load_config(env_path: Path | None = None) -> dict[str, Any]:
         "bind_host": get("SCG_CRM_BIND_HOST", "127.0.0.1"),
         "bind_port": int(get("SCG_CRM_BIND_PORT", "8787")),
         "ingest_token": ingest_token,
+        "cloud_events_url": get("SCG_CLOUD_EVENTS_URL", f"{BASE_URL}/api/cloud-events").strip(),
+        "cloud_drain_token": cloud_drain_token,
         "crm_api_token": get("CRM_API_TOKEN", get("SCG_CRM_API_TOKEN", ingest_token)).strip(),
         "hmac_secret": get("SCG_CRM_HMAC_SECRET", "").strip(),
         "unsubscribe_secret": get_studio_secret("SCG_UNSUBSCRIBE_SECRET", "").strip(),
@@ -213,6 +216,7 @@ def redact_secrets(text: str, cfg: dict[str, Any] | None = None) -> str:
         for key in (
             "db_password",
             "ingest_token",
+            "cloud_drain_token",
             "crm_api_token",
             "hmac_secret",
             "unsubscribe_secret",

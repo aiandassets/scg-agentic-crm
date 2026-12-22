@@ -114,6 +114,78 @@ def parse_marker_lines(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
     return found
 
 
+DEFAULT_CLOUD_EVENTS_URL = "https://thesealcoatguru.com/api/cloud-events"
+
+
+def pull_neon_cloud_events(cfg: dict[str, Any], *, limit: int = 100) -> tuple[list[dict[str, Any]], str | None]:
+    token = str(cfg.get("cloud_drain_token") or "").strip()
+    if not token:
+        return [], "missing_cloud_drain_token"
+    base_url = str(cfg.get("cloud_events_url") or DEFAULT_CLOUD_EVENTS_URL).strip()
+    sep = "&" if "?" in base_url else "?"
+    url = f"{base_url}{sep}limit={int(limit)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "SCG-Agentic-CRM/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            parsed = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+        return [], redact_secrets(f"HTTP {exc.code}: {err_body}".strip(), cfg)
+    except Exception as exc:
+        return [], redact_secrets(str(exc), cfg)
+    if not isinstance(parsed, dict) or parsed.get("ok") is False or not isinstance(parsed.get("events"), list):
+        return [], redact_secrets("invalid_cloud_events_response", cfg)
+    events: list[dict[str, Any]] = []
+    for item in parsed["events"]:
+        if isinstance(item, dict):
+            events.append({
+                "event_id": str(item.get("event_id") or "").strip(),
+                "event_type": str(item.get("event_type") or "").strip(),
+                "payload": item.get("payload"),
+            })
+    return events, None
+
+
+def ack_neon_cloud_events(cfg: dict[str, Any], event_ids: list[str]) -> tuple[int, str | None]:
+    ids = [str(eid).strip() for eid in (event_ids or []) if str(eid or "").strip()]
+    if not ids:
+        return 0, None
+    token = str(cfg.get("cloud_drain_token") or "").strip()
+    if not token:
+        return 0, "missing_cloud_drain_token"
+    url = str(cfg.get("cloud_events_url") or DEFAULT_CLOUD_EVENTS_URL).strip()
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"ack_ids": ids}).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "SCG-Agentic-CRM/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            parsed = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+        return 0, redact_secrets(f"HTTP {exc.code}: {err_body}".strip(), cfg)
+    except Exception as exc:
+        return 0, redact_secrets(str(exc), cfg)
+    if not isinstance(parsed, dict) or parsed.get("ok") is False:
+        return 0, redact_secrets("invalid_cloud_events_ack_response", cfg)
+    return int(parsed.get("acked") or 0), None
+
+
 def pull_vercel_logs(cfg: dict[str, Any], *, since: str = "2h", limit: int = 1000) -> tuple[list[tuple[str, dict[str, Any]]], str | None]:
     cwd = Path(cfg["studio_root"]) / "web_hub"
     if not cwd.is_dir():
@@ -608,29 +680,80 @@ def run_once(cfg: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
             LEGACY_SEED_MARKER.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 
-        events, v_err = pull_vercel_logs(cfg)
-        if v_err:
-            report["vercel_error"] = v_err
-            report["vercel_events"] = 0
-        else:
-            ingested = 0
-            for ev_type, payload in events:
-                if dry_run:
-                    ingested += 1
-                    continue
-                try:
-                    with _savepoint(conn, "sp_ingest"):
-                        ingest_event(conn, ev_type, payload, source="vercel_log", studio_root=studio_root)
-                    ingested += 1
-                except Exception as exc:
-                    enqueue_dlq(
-                        conn,
-                        event_id=_dlq_event_id(ev_type, payload),
-                        event_type=ev_type,
-                        payload=payload,
-                        error=redact_secrets(str(exc), cfg),
-                    )
-            report["vercel_events"] = ingested
+        has_neon_token = bool(str(cfg.get("cloud_drain_token") or "").strip())
+        neon_err: str | None = None
+        neon_ack_err: str | None = None
+        report["neon_events"] = 0
+        report["neon_acked"] = 0
+        if has_neon_token:
+            neon_events, neon_err = pull_neon_cloud_events(cfg)
+            if neon_err:
+                report["neon_error"] = neon_err
+            else:
+                neon_ingested = 0
+                ack_ids: list[str] = []
+                for item in neon_events:
+                    ev_id = str(item.get("event_id") or "").strip()
+                    ev_type = str(item.get("event_type") or "").strip()
+                    raw_payload = item.get("payload")
+                    if dry_run:
+                        neon_ingested += 1
+                        continue
+                    try:
+                        if not isinstance(raw_payload, dict):
+                            raise ValueError(f"Expected dict payload for neon event {ev_id or ev_type}")
+                        with _savepoint(conn, "sp_neon"):
+                            ingest_event(conn, ev_type, raw_payload, source="neon_cloud", studio_root=studio_root)
+                        neon_ingested += 1
+                    except Exception as exc:
+                        dlq_payload = raw_payload if isinstance(raw_payload, dict) else {"raw_payload": str(raw_payload)}
+                        enqueue_dlq(
+                            conn,
+                            event_id=ev_id or _dlq_event_id(ev_type or "unknown", dlq_payload),
+                            event_type=ev_type or "unknown",
+                            payload=dlq_payload,
+                            error=redact_secrets(str(exc), cfg),
+                        )
+                    if ev_id:
+                        ack_ids.append(ev_id)
+                report["neon_events"] = neon_ingested
+                if not dry_run and ack_ids:
+                    conn.commit()
+                    acked_count, neon_ack_err = ack_neon_cloud_events(cfg, ack_ids)
+                    report["neon_acked"] = acked_count
+                    if neon_ack_err:
+                        report["neon_ack_error"] = neon_ack_err
+
+        v_err: str | None = None
+        should_pull_vercel = (
+            not has_neon_token
+            or bool(neon_err)
+            or os.environ.get("SCG_PULL_VERCEL_LOGS") == "1"
+        )
+        if should_pull_vercel:
+            events, v_err = pull_vercel_logs(cfg)
+            if v_err:
+                report["vercel_error"] = v_err
+                report["vercel_events"] = 0
+            else:
+                ingested = 0
+                for ev_type, payload in events:
+                    if dry_run:
+                        ingested += 1
+                        continue
+                    try:
+                        with _savepoint(conn, "sp_ingest"):
+                            ingest_event(conn, ev_type, payload, source="vercel_log", studio_root=studio_root)
+                        ingested += 1
+                    except Exception as exc:
+                        enqueue_dlq(
+                            conn,
+                            event_id=_dlq_event_id(ev_type, payload),
+                            event_type=ev_type,
+                            payload=payload,
+                            error=redact_secrets(str(exc), cfg),
+                        )
+                report["vercel_events"] = ingested
 
         report["stripe"] = reconcile_stripe_sessions(conn, cfg, limit=50, dry_run=dry_run)
         report["drip"] = run_drip_scheduler(conn, cfg, dry_run=dry_run, commit_each=not dry_run)
@@ -640,7 +763,13 @@ def run_once(cfg: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
             report["remediations"].append(f"replayed_dlq:{dlq_res['resolved']}")
 
         metrics = funnel_health(conn)
-        health_ok = (metrics["dlq_open"] == 0) and not report.get("stripe", {}).get("error") and not v_err
+        health_ok = (
+            (metrics["dlq_open"] == 0)
+            and not report.get("stripe", {}).get("error")
+            and not neon_err
+            and not neon_ack_err
+            and not v_err
+        )
         report["ok"] = health_ok
         report["metrics_summary"] = {
             "contacts": metrics["contacts"],

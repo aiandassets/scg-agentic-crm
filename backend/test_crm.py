@@ -29,13 +29,16 @@ BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from crm_config import build_unsubscribe_url, estimate_ai_stack_cents, load_config, load_sku_catalog
+from crm_config import build_unsubscribe_url, estimate_ai_stack_cents, load_config, load_sku_catalog, redact_secrets
 from crm_daemon import (
     _eligible_lanes_for_contact,
+    ack_neon_cloud_events,
     parse_marker_lines,
+    pull_neon_cloud_events,
     pull_vercel_logs,
     reconcile_stripe_sessions,
     run_drip_scheduler,
+    run_once,
     send_via_resend,
 )
 from crm_db import (
@@ -880,6 +883,333 @@ class TestSixBugFixesRegression(unittest.TestCase):
                     )
                     cur.execute("DELETE FROM contacts WHERE email IN (%s, %s, %s)", (em_comm, em_ab_live, em_ab_test))
                 conn.commit()
+
+
+class TestNeonCloudDrain(unittest.TestCase):
+    def _make_fake_conn(self, events_log: list[str] | None = None):
+        log = events_log if events_log is not None else []
+
+        class _FakeCursor:
+            def execute(self, sql, _params=None):
+                log.append(f"sql:{sql}")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class _FakeConn:
+            def cursor(self):
+                return _FakeCursor()
+
+            def commit(self):
+                log.append("commit")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        return _FakeConn()
+
+    def _base_metrics(self, dlq_open: int = 0) -> dict:
+        return {
+            "contacts": 1,
+            "deals": 0,
+            "paid_orders": 0,
+            "open_orders": 0,
+            "expired_orders": 0,
+            "refunded_orders": 0,
+            "emails_opened": 0,
+            "emails_clicked": 0,
+            "emails_bounced": 0,
+            "events": 1,
+            "dlq_open": dlq_open,
+        }
+
+    def test_config_defaults_fallback_and_secret_redaction(self) -> None:
+        token = "scg_drain_super_secret_token_987654"
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(f"SCG_CRM_INGEST_TOKEN={token}\n", encoding="utf-8")
+            with patch.dict("os.environ", {"SCG_CLOUD_DRAIN_TOKEN": "", "SCG_CRM_INGEST_TOKEN": "", "SCG_CLOUD_EVENTS_URL": ""}, clear=False):
+                cfg = load_config(env_path)
+            self.assertEqual(cfg["cloud_events_url"], "https://thesealcoatguru.com/api/cloud-events")
+            self.assertEqual(cfg["cloud_drain_token"], token)
+
+            redacted = redact_secrets(f"Bearer {token} leaked in error", cfg)
+            self.assertNotIn(token, redacted)
+            self.assertIn("[REDACTED]", redacted)
+
+        # HTTP error paths in pull and ack also scrub cloud_drain_token
+        def fail_http(_req, timeout=20):
+            raise urllib.error.HTTPError(
+                "https://thesealcoatguru.com/api/cloud-events",
+                502,
+                "Bad Gateway",
+                {},
+                fp=_DummyErrorBody(f"upstream failed with {token}"),
+            )
+
+        cfg_test = {"cloud_events_url": "https://example.invalid/api/cloud-events", "cloud_drain_token": token}
+        with patch("crm_daemon.urllib.request.urlopen", side_effect=fail_http):
+            evs, pull_err = pull_neon_cloud_events(cfg_test, limit=25)
+            acked, ack_err = ack_neon_cloud_events(cfg_test, ["ev_1"])
+        self.assertEqual(evs, [])
+        self.assertEqual(acked, 0)
+        self.assertIsNotNone(pull_err)
+        self.assertIsNotNone(ack_err)
+        self.assertNotIn(token, pull_err)
+        self.assertNotIn(token, ack_err)
+        self.assertIn("[REDACTED]", pull_err)
+        self.assertIn("[REDACTED]", ack_err)
+
+        # Empty ack_ids skips HTTP call completely
+        with patch("crm_daemon.urllib.request.urlopen", side_effect=AssertionError("must not call HTTP")):
+            self.assertEqual(ack_neon_cloud_events(cfg_test, []), (0, None))
+
+    def test_neon_drain_happy_path_commits_before_ack_and_skips_vercel_logs(self) -> None:
+        order: list[str] = []
+        requests_seen: list[tuple[str, str, str, bytes | None]] = []
+        token = "scg_drain_happy_token_123456"
+        cfg = {
+            "studio_root": "/tmp",
+            "cloud_events_url": "https://thesealcoatguru.com/api/cloud-events",
+            "cloud_drain_token": token,
+        }
+        fake_conn = self._make_fake_conn(order)
+        sample_events = [
+            {"event_id": "ne_1", "event_type": "lead-magnet", "payload": {"email": "a@example.invalid"}, "created_at": "2026-12-22T00:00:00Z"},
+            {"event_id": "ne_2", "event_type": "quote-lead", "payload": {"email": "b@example.invalid"}, "created_at": "2026-12-22T00:01:00Z"},
+        ]
+
+        def fake_urlopen(req, timeout=20):
+            requests_seen.append((req.get_method(), req.full_url, req.get_header("Authorization"), req.data))
+            if req.get_method() == "GET":
+                order.append("pull")
+                return _DummyResp({"ok": True, "count": 2, "events": sample_events})
+            order.append("ack")
+            return _DummyResp({"ok": True, "acked": 2})
+
+        def fake_ingest(_conn, ev_type, _payload, *, source, studio_root=None):
+            order.append(f"ingest:{source}:{ev_type}")
+            return {"event_id": "ok"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / ".seeded"
+            marker.write_text("ok", encoding="utf-8")
+            with (
+                patch("crm_daemon.LEGACY_SEED_MARKER", marker),
+                patch("crm_daemon.connect", return_value=fake_conn),
+                patch("crm_daemon.ensure_schema"),
+                patch("crm_daemon.urllib.request.urlopen", side_effect=fake_urlopen),
+                patch("crm_daemon.ingest_event", side_effect=fake_ingest),
+                patch("crm_daemon.pull_vercel_logs", side_effect=AssertionError("vercel logs must not be called")),
+                patch("crm_daemon.reconcile_stripe_sessions", return_value={"skipped": True, "processed": 0}),
+                patch("crm_daemon.run_drip_scheduler", return_value={"planned": 0, "sent": 0}),
+                patch("crm_daemon.replay_dlq", return_value={"due": 0, "resolved": 0, "failed": 0}),
+                patch("crm_daemon.funnel_health", return_value=self._base_metrics(dlq_open=0)),
+                patch("crm_daemon.record_health_check"),
+                patch("crm_daemon.maybe_send_fault_alert"),
+                patch.dict("os.environ", {"SCG_PULL_VERCEL_LOGS": ""}, clear=False),
+            ):
+                report = run_once(cfg, dry_run=False)
+
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["neon_events"], 2)
+        self.assertEqual(report["neon_acked"], 2)
+        self.assertNotIn("neon_error", report)
+        self.assertNotIn("neon_ack_error", report)
+        self.assertNotIn("vercel_events", report)
+
+        # Verify HTTP contract and auth headers
+        self.assertEqual(requests_seen[0][0], "GET")
+        self.assertEqual(requests_seen[0][1], "https://thesealcoatguru.com/api/cloud-events?limit=100")
+        self.assertEqual(requests_seen[0][2], f"Bearer {token}")
+        self.assertEqual(requests_seen[1][0], "POST")
+        self.assertEqual(requests_seen[1][1], "https://thesealcoatguru.com/api/cloud-events")
+        self.assertEqual(requests_seen[1][2], f"Bearer {token}")
+        self.assertEqual(json.loads(requests_seen[1][3].decode("utf-8")), {"ack_ids": ["ne_1", "ne_2"]})
+
+        # Verify commit strictly precedes ack and source is neon_cloud
+        self.assertIn("ingest:neon_cloud:lead-magnet", order)
+        self.assertIn("ingest:neon_cloud:quote-lead", order)
+        first_commit = order.index("commit")
+        ack_idx = order.index("ack")
+        self.assertLess(first_commit, ack_idx)
+
+    def test_neon_dlq_on_bad_event_still_acks_poisoned_event_id(self) -> None:
+        order: list[str] = []
+        dlq_calls: list[dict] = []
+        acked_ids_seen: list[str] = []
+        cfg = {
+            "studio_root": "/tmp",
+            "cloud_events_url": "https://thesealcoatguru.com/api/cloud-events",
+            "cloud_drain_token": "scg_drain_dlq_token_123456",
+        }
+        fake_conn = self._make_fake_conn(order)
+        events = [
+            {"event_id": "ne_bad", "event_type": "lead-magnet", "payload": {"bad": True}},
+            {"event_id": "ne_good", "event_type": "lead-magnet", "payload": {"email": "ok@example.invalid"}},
+        ]
+
+        def fake_ingest(_conn, _ev_type, payload, *, source, studio_root=None):
+            if payload.get("bad"):
+                raise RuntimeError("boom poisoned row")
+            order.append(f"ingested:{source}")
+            return {"ok": True}
+
+        def fake_dlq(_conn, **kwargs):
+            dlq_calls.append(kwargs)
+            order.append(f"dlq:{kwargs['event_id']}")
+
+        def fake_ack(_cfg, ids):
+            order.append("ack")
+            acked_ids_seen.extend(ids)
+            return len(ids), None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / ".seeded"
+            marker.write_text("ok", encoding="utf-8")
+            with (
+                patch("crm_daemon.LEGACY_SEED_MARKER", marker),
+                patch("crm_daemon.connect", return_value=fake_conn),
+                patch("crm_daemon.ensure_schema"),
+                patch("crm_daemon.pull_neon_cloud_events", return_value=(events, None)),
+                patch("crm_daemon.ingest_event", side_effect=fake_ingest),
+                patch("crm_daemon.enqueue_dlq", side_effect=fake_dlq),
+                patch("crm_daemon.ack_neon_cloud_events", side_effect=fake_ack),
+                patch("crm_daemon.pull_vercel_logs", side_effect=AssertionError("should not fallback")),
+                patch("crm_daemon.reconcile_stripe_sessions", return_value={"skipped": True, "processed": 0}),
+                patch("crm_daemon.run_drip_scheduler", return_value={"planned": 0, "sent": 0}),
+                patch("crm_daemon.replay_dlq", return_value={"due": 0, "resolved": 0, "failed": 0}),
+                patch("crm_daemon.funnel_health", return_value=self._base_metrics(dlq_open=1)),
+                patch("crm_daemon.record_health_check"),
+                patch("crm_daemon.maybe_send_fault_alert"),
+                patch.dict("os.environ", {"SCG_PULL_VERCEL_LOGS": ""}, clear=False),
+            ):
+                report = run_once(cfg, dry_run=False)
+
+        self.assertEqual(report["neon_events"], 1)
+        self.assertEqual(report["neon_acked"], 2)
+        self.assertEqual(len(dlq_calls), 1)
+        self.assertEqual(dlq_calls[0]["event_id"], "ne_bad")
+        self.assertEqual(acked_ids_seen, ["ne_bad", "ne_good"])
+        self.assertLess(order.index("dlq:ne_bad"), order.index("commit"))
+        self.assertLess(order.index("commit"), order.index("ack"))
+
+    def test_neon_http_error_falls_back_to_pull_vercel_logs_and_marks_unhealthy(self) -> None:
+        cfg = {
+            "studio_root": "/tmp",
+            "cloud_events_url": "https://thesealcoatguru.com/api/cloud-events",
+            "cloud_drain_token": "scg_drain_err_token_123456",
+        }
+        fake_conn = self._make_fake_conn()
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / ".seeded"
+            marker.write_text("ok", encoding="utf-8")
+            with (
+                patch("crm_daemon.LEGACY_SEED_MARKER", marker),
+                patch("crm_daemon.connect", return_value=fake_conn),
+                patch("crm_daemon.ensure_schema"),
+                patch("crm_daemon.pull_neon_cloud_events", return_value=([], "HTTP 503: down")),
+                patch("crm_daemon.pull_vercel_logs", return_value=([("lead-magnet", {"email": "fb@example.invalid"})], None)) as mock_vercel,
+                patch("crm_daemon.ingest_event", return_value={"ok": True}) as mock_ingest,
+                patch("crm_daemon.ack_neon_cloud_events") as mock_ack,
+                patch("crm_daemon.reconcile_stripe_sessions", return_value={"skipped": True, "processed": 0}),
+                patch("crm_daemon.run_drip_scheduler", return_value={"planned": 0, "sent": 0}),
+                patch("crm_daemon.replay_dlq", return_value={"due": 0, "resolved": 0, "failed": 0}),
+                patch("crm_daemon.funnel_health", return_value=self._base_metrics(dlq_open=0)),
+                patch("crm_daemon.record_health_check"),
+                patch("crm_daemon.maybe_send_fault_alert"),
+            ):
+                report = run_once(cfg, dry_run=False)
+
+        mock_vercel.assert_called_once()
+        mock_ingest.assert_called_once()
+        mock_ack.assert_not_called()
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["neon_error"], "HTTP 503: down")
+        self.assertEqual(report["neon_events"], 0)
+        self.assertEqual(report["neon_acked"], 0)
+        self.assertEqual(report["vercel_events"], 1)
+
+    def test_neon_dry_run_skips_ack_and_commit(self) -> None:
+        order: list[str] = []
+        cfg = {
+            "studio_root": "/tmp",
+            "cloud_events_url": "https://thesealcoatguru.com/api/cloud-events",
+            "cloud_drain_token": "scg_drain_dry_token_123456",
+        }
+        fake_conn = self._make_fake_conn(order)
+        events = [{"event_id": "ne_dry_1", "event_type": "lead-magnet", "payload": {"email": "d@example.invalid"}}]
+        with (
+            patch("crm_daemon.connect", return_value=fake_conn),
+            patch("crm_daemon.ensure_schema"),
+            patch("crm_daemon.pull_neon_cloud_events", return_value=(events, None)),
+            patch("crm_daemon.ingest_event", side_effect=AssertionError("dry_run must not ingest")),
+            patch("crm_daemon.ack_neon_cloud_events", side_effect=AssertionError("dry_run must not ack")),
+            patch("crm_daemon.pull_vercel_logs", side_effect=AssertionError("dry_run must not pull vercel logs")),
+            patch("crm_daemon.reconcile_stripe_sessions", return_value={"skipped": True, "processed": 0}),
+            patch("crm_daemon.run_drip_scheduler", return_value={"planned": 0, "sent": 0}),
+            patch("crm_daemon.replay_dlq", return_value={"due": 0, "resolved": 0, "failed": 0}),
+            patch("crm_daemon.funnel_health", return_value=self._base_metrics(dlq_open=0)),
+            patch("crm_daemon.maybe_send_fault_alert"),
+            patch.dict("os.environ", {"SCG_PULL_VERCEL_LOGS": ""}, clear=False),
+        ):
+            report = run_once(cfg, dry_run=True)
+
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["neon_events"], 1)
+        self.assertEqual(report["neon_acked"], 0)
+        self.assertNotIn("commit", order)
+
+    def test_neon_ack_error_marks_unhealthy(self) -> None:
+        cfg = {
+            "studio_root": "/tmp",
+            "cloud_events_url": "https://thesealcoatguru.com/api/cloud-events",
+            "cloud_drain_token": "scg_drain_ackerr_token_123456",
+        }
+        fake_conn = self._make_fake_conn()
+        events = [{"event_id": "ne_1", "event_type": "lead-magnet", "payload": {"email": "a@example.invalid"}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / ".seeded"
+            marker.write_text("ok", encoding="utf-8")
+            with (
+                patch("crm_daemon.LEGACY_SEED_MARKER", marker),
+                patch("crm_daemon.connect", return_value=fake_conn),
+                patch("crm_daemon.ensure_schema"),
+                patch("crm_daemon.pull_neon_cloud_events", return_value=(events, None)),
+                patch("crm_daemon.ingest_event", return_value={"ok": True}),
+                patch("crm_daemon.ack_neon_cloud_events", return_value=(0, "HTTP 500: ack failed")),
+                patch("crm_daemon.pull_vercel_logs", side_effect=AssertionError("should not fallback on ack error")),
+                patch("crm_daemon.reconcile_stripe_sessions", return_value={"skipped": True, "processed": 0}),
+                patch("crm_daemon.run_drip_scheduler", return_value={"planned": 0, "sent": 0}),
+                patch("crm_daemon.replay_dlq", return_value={"due": 0, "resolved": 0, "failed": 0}),
+                patch("crm_daemon.funnel_health", return_value=self._base_metrics(dlq_open=0)),
+                patch("crm_daemon.record_health_check"),
+                patch("crm_daemon.maybe_send_fault_alert"),
+                patch.dict("os.environ", {"SCG_PULL_VERCEL_LOGS": ""}, clear=False),
+            ):
+                report = run_once(cfg, dry_run=False)
+
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["neon_events"], 1)
+        self.assertEqual(report["neon_acked"], 0)
+        self.assertEqual(report["neon_ack_error"], "HTTP 500: ack failed")
+
+
+class _DummyErrorBody:
+    def __init__(self, text: str) -> None:
+        self._raw = text.encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def close(self) -> None:
+        pass
 
 
 if __name__ == "__main__":
