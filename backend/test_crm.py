@@ -486,7 +486,7 @@ class TestPostgresAndServer(unittest.TestCase):
                         (f"legacy:{exp_email}:contractor_day2", cid, exp_email),
                     )
                 with patch("crm_daemon.urllib.request.urlopen", side_effect=fake_resend_urlopen):
-                    run_drip_scheduler(conn, cfg, max_sends=50)
+                    run_drip_scheduler(conn, cfg, max_sends=50, commit_each=False)
                 # Must send ab_hr1 with real recovery_url (and NOT send cs_test_* or ct_day1!)
                 ab_sent = [p for p in sent_payloads if p["to"] == [exp_email] and rec_url in p["html"]]
                 self.assertEqual(len(ab_sent), 1)
@@ -617,6 +617,109 @@ class TestPostgresAndServer(unittest.TestCase):
 
         with connect(self.cfg) as conn:
             ra_delete(conn, "contacts", str(contact_id))
+
+    def test_p0_guards_ab_double_count_savepoint_dlq_onboarding_and_lead_fields(self) -> None:
+        from crm_daemon import _dlq_event_id, _savepoint
+
+        # 1) A/B conversion double-count guard: two paid orders/retries with same session_id count once
+        ab_email = f"{self.prefix}_abdc@example.invalid"
+        ab_sid = f"cs_live_{self.prefix}_abdc"
+        lane = f"test_{self.prefix}"
+        lead_deal_id = None
+        try:
+            with connect(self.cfg) as conn:
+                contact = upsert_contact(conn, {"email": ab_email, "role": "contractor"})
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO ab_variants (lane, step_id, variant_id, subject, sends) VALUES (%s, 'dc', 'v1', 'Sub', 1) ON CONFLICT DO NOTHING",
+                        (lane,),
+                    )
+                    cur.execute(
+                        "INSERT INTO email_deliveries (idempotency_key, contact_id, email, lane, step_id, variant_id, subject, status, sent_at) VALUES (%s, %s, %s, %s, 'dc', 'v1', 'Sub', 'sent', NOW())",
+                        (f"{self.prefix}_dc_1", contact["id"], ab_email, lane),
+                    )
+                    cur.execute(
+                        "INSERT INTO email_deliveries (idempotency_key, contact_id, email, lane, step_id, variant_id, subject, status, sent_at) VALUES (%s, %s, %s, %s, 'dc', 'v1', 'Sub', 'sent', NOW() - INTERVAL '5 minutes')",
+                        (f"{self.prefix}_dc_2", contact["id"], ab_email, lane),
+                    )
+                upsert_order(conn, {"stripe_session_id": ab_sid, "email": ab_email, "product_keys": ["blueprint_29"], "amount_cents": 2900, "status": "paid"})
+                upsert_order(conn, {"stripe_session_id": ab_sid, "email": ab_email, "product_keys": ["blueprint_29"], "amount_cents": 2900, "status": "paid"})
+                with conn.cursor() as cur:
+                    cur.execute("SELECT conversions FROM ab_variants WHERE lane = %s AND step_id = 'dc' AND variant_id = 'v1'", (lane,))
+                    self.assertEqual(cur.fetchone()["conversions"], 1)
+                    cur.execute("SELECT COUNT(*) AS n FROM email_deliveries WHERE converted_order_id = %s", (ab_sid,))
+                    self.assertEqual(cur.fetchone()["n"], 1)
+
+                # 2) SAVEPOINT recovery keeps transaction healthy for enqueue_dlq + deterministic SHA-256 DLQ key
+                p_a = {"b": 2, "a": 1}
+                p_b = {"a": 1, "b": 2}
+                self.assertEqual(_dlq_event_id("quote-lead", p_a), _dlq_event_id("quote-lead", p_b))
+                self.assertTrue(_dlq_event_id("quote-lead", p_a).startswith("vercel_quote-lead_"))
+                with self.assertRaises(Exception):
+                    with _savepoint(conn, "sp_test_bad"):
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT 1 / 0")
+                dlq_id = f"{self.prefix}_sp_dlq"
+                enqueue_dlq(conn, event_id=dlq_id, event_type="quote-lead", payload={"x": 1}, error="div0")
+                with conn.cursor() as cur:
+                    cur.execute("SELECT event_id FROM dead_letter_queue WHERE event_id = %s", (dlq_id,))
+                    self.assertEqual(cur.fetchone()["event_id"], dlq_id)
+
+                # 3) /ai-stack/success/ onboarding submission does NOT create duplicate qualified deal
+                onb_email = f"{self.prefix}_onb@example.invalid"
+                ingest_event(conn, "stripe-event", {
+                    "stripe_session_id": f"cs_live_{self.prefix}_onb", "email": onb_email,
+                    "product_keys": ["SCG-VOICE"], "amount_cents": 100000, "status": "paid", "livemode": True,
+                })
+                res_onb = ingest_event(conn, "ai-waitlist", {
+                    "email": onb_email, "source_page": "/ai-stack/success/?sku=SCG-VOICE",
+                    "notes": "Preferred greeting ready", "waitlist_id": f"{self.prefix}_onb_wl",
+                })
+                self.assertTrue(res_onb["onboarding_only"])
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pipeline, stage, notes FROM deals WHERE contact_id = %s", (res_onb["contact_id"],))
+                    deals = cur.fetchall()
+                    self.assertEqual(len(deals), 1)
+                    self.assertEqual((deals[0]["pipeline"], deals[0]["stage"]), ("ai_stack", "won"))
+                    self.assertIn("Preferred greeting ready", deals[0]["notes"])
+
+                # 4) /api/lead zip5 + market_slug + commercial_parking_lot + video-submission why_motivation + guards
+                lead_email = f"{self.prefix}_comm@example.invalid"
+                res_lead = ingest_event(conn, "quote-lead", {
+                    "lead_id": f"{self.prefix}_ld", "email": lead_email, "zip5": "19901",
+                    "market_slug": "dover-de", "service_type": "commercial_parking_lot",
+                    "property_name": "Bayview Plaza", "approx_spaces": "45", "budget_bracket": "$5k-$10k",
+                    "estimated_value_cents": "not_an_int",
+                })
+                lead_deal_id = res_lead["deal_id"]
+                with conn.cursor() as cur:
+                    cur.execute("SELECT zip_code, tags FROM contacts WHERE id = %s", (res_lead["contact_id"],))
+                    lc = cur.fetchone()
+                    self.assertEqual(lc["zip_code"], "19901")
+                    self.assertIn("market:dover-de", lc["tags"])
+                    cur.execute("SELECT pipeline, value_cents, notes FROM deals WHERE id = %s", (lead_deal_id,))
+                    ld = cur.fetchone()
+                    self.assertEqual((ld["pipeline"], ld["value_cents"]), ("commercial_lot", 0))
+                    self.assertIn("Bayview Plaza", ld["notes"])
+
+                res_no_email = ingest_event(conn, "quote-lead", {"lead_id": f"{self.prefix}_noem", "zip5": "19901"})
+                self.assertEqual(res_no_email.get("skipped"), "missing_email")
+
+                vs_email = f"{self.prefix}_vs@example.invalid"
+                res_vs = ingest_event(conn, "video-submission", {
+                    "submission_id": f"{self.prefix}_sub", "email": vs_email,
+                    "creator_type": "pro_sealcoater", "why_motivation": "Grow my crew",
+                })
+                with conn.cursor() as cur:
+                    cur.execute("SELECT why_motivation FROM contacts WHERE id = %s", (res_vs["contact_id"],))
+                    self.assertEqual(cur.fetchone()["why_motivation"], "Grow my crew")
+                conn.commit()
+        finally:
+            if lead_deal_id is not None:
+                with connect(self.cfg) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM deals WHERE id = %s", (lead_deal_id,))
+                    conn.commit()
 
 
 class TestDailyHygieneAndStatuses(unittest.TestCase):

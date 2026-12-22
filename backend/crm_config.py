@@ -51,18 +51,18 @@ def load_config(env_path: Path | None = None) -> dict[str, Any]:
     """Return merged runtime config with CRM .env taking precedence over defaults."""
     file_vals = parse_dotenv(env_path or DEFAULT_ENV_PATH)
 
-    def get(key: str, default: str = "") -> str:
-        return os.environ[key] if os.environ.get(key) else file_vals.get(key, default)
-
-    studio_root = Path(get("SEALCOAT_STUDIO_ROOT", str(DEFAULT_STUDIO_ROOT)))
-    studio_env = parse_dotenv(studio_root / "secrets" / ".env")
-
-    def get_studio_secret(key: str, default: str = "") -> str:
+    def _pick(key: str, default: str, *sources: dict[str, str]) -> str:
         if os.environ.get(key):
             return os.environ[key]
-        if file_vals.get(key):
-            return file_vals[key]
-        return studio_env.get(key, default)
+        for src in sources:
+            if key in src and src[key] != "":
+                return src[key]
+        return default
+
+    studio_root = Path(_pick("SEALCOAT_STUDIO_ROOT", str(DEFAULT_STUDIO_ROOT), file_vals))
+    studio_env = parse_dotenv(studio_root / "secrets" / ".env")
+    get = lambda k, d="": _pick(k, d, file_vals)
+    get_studio_secret = lambda k, d="": _pick(k, d, file_vals, studio_env)
 
     db_host = get("SCG_CRM_DB_HOST", "127.0.0.1")
     db_port = int(get("SCG_CRM_DB_PORT", "5432"))

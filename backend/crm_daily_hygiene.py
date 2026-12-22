@@ -18,7 +18,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -29,22 +32,29 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from crm_config import load_config  # noqa: E402
+from crm_daemon import LOGS_DIR, send_via_resend  # noqa: E402
 from crm_db import (  # noqa: E402
+    _merge_unique_list,
     connect,
     ensure_schema,
     record_health_check,
     upsert_contact,
     upsert_deal,
 )
+from crm_templates import AI_STACK_SKUS  # noqa: E402
 
 STUDIO_ROOT = Path("/Users/premiumpin/Desktop/BrettSchick/sealcoat_studio")
 DEFAULT_PROSPECTS_PATH = STUDIO_ROOT / "config" / "sponsor_prospects.json"
 DEFAULT_LEDGER_PATH = STUDIO_ROOT / "state" / "sponsor_outreach_ledger.json"
 DEFAULT_FOLLOWUP_PATH = STUDIO_ROOT / "state" / "sponsor_followup_state.json"
+WATCHDOG_STATE_FILE = LOGS_DIR / ".watchdog_state"
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _SYNTHETIC_SUFFIXES = ("@example.com", "@example.org", "@example.net", "@test.local", "@invalid")
-_AI_STACK_SKUS = {"SCG-VOICE", "SCG-TALK", "SCG-CRM", "SCG-WEB", "SCG-FULL-AI-STACK", "SCG-LEADS"}
+_AI_STACK_SKU_SET = set(AI_STACK_SKUS)
+_MERGE_TEXT_COLS = ("name", "phone", "company", "why_motivation", "zip_code", "state_code", "first_utm_source", "first_video_id")
+_MERGE_BOOL_COLS = ("unsubscribed", "bounced", "complained")
+_REPOINT_TABLES = ("deals", "orders", "email_deliveries")
 
 _SPONSOR_STAGE_RANK = {
     "prospect": 0,
@@ -115,17 +125,7 @@ def _map_draft_status_to_stage(raw_status: str) -> str:
 
 
 def _merge_unique(a: Any, b: Any) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for src in (a, b):
-        if not isinstance(src, list):
-            continue
-        for item in src:
-            s = str(item or "").strip()
-            if s and s not in seen:
-                seen.add(s)
-                out.append(s)
-    return out
+    return _merge_unique_list(a if isinstance(a, list) else [], [str(x) for x in (b if isinstance(b, list) else [])])
 
 
 def sync_sponsors(
@@ -267,52 +267,24 @@ def dedup_and_merge_contacts(conn, *, dry_run: bool = False) -> int:
             continue
         tags = list(primary.get("tags") or [])
         owned = list(primary.get("owned_products") or [])
-        fields: dict[str, Any] = {
-            "name": primary.get("name"),
-            "phone": primary.get("phone"),
-            "company": primary.get("company"),
-            "why_motivation": primary.get("why_motivation"),
-            "zip_code": primary.get("zip_code"),
-            "state_code": primary.get("state_code"),
-            "first_utm_source": primary.get("first_utm_source"),
-            "first_video_id": primary.get("first_video_id"),
-            "unsubscribed": bool(primary.get("unsubscribed")),
-            "bounced": bool(primary.get("bounced")),
-            "complained": bool(primary.get("complained")),
-        }
+        fields: dict[str, Any] = {k: primary.get(k) for k in _MERGE_TEXT_COLS}
+        fields.update({k: bool(primary.get(k)) for k in _MERGE_BOOL_COLS})
         for ex in extras:
             tags = _merge_unique(tags, ex.get("tags"))
             owned = _merge_unique(owned, ex.get("owned_products"))
-            for k in ("name", "phone", "company", "why_motivation", "zip_code", "state_code", "first_utm_source", "first_video_id"):
+            for k in _MERGE_TEXT_COLS:
                 if not fields[k] and ex.get(k):
                     fields[k] = ex[k]
-            fields["unsubscribed"] = fields["unsubscribed"] or bool(ex.get("unsubscribed"))
-            fields["bounced"] = fields["bounced"] or bool(ex.get("bounced"))
-            fields["complained"] = fields["complained"] or bool(ex.get("complained"))
+            for k in _MERGE_BOOL_COLS:
+                fields[k] = fields[k] or bool(ex.get(k))
             with conn.cursor() as cur:
-                cur.execute("UPDATE deals SET contact_id = %s WHERE contact_id = %s", (primary["id"], ex["id"]))
-                cur.execute("UPDATE orders SET contact_id = %s WHERE contact_id = %s", (primary["id"], ex["id"]))
-                cur.execute("UPDATE email_deliveries SET contact_id = %s WHERE contact_id = %s", (primary["id"], ex["id"]))
+                for tbl in _REPOINT_TABLES:
+                    cur.execute(f"UPDATE {tbl} SET contact_id = %s WHERE contact_id = %s", (primary["id"], ex["id"]))
                 cur.execute("DELETE FROM contacts WHERE id = %s", (ex["id"],))
+        cols = (*_MERGE_TEXT_COLS, *_MERGE_BOOL_COLS)
+        set_sql = ", ".join(f"{k} = %s" for k in cols) + ", owned_products = %s, tags = %s, updated_at = NOW()"
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE contacts
-                SET name = %s, phone = %s, company = %s, why_motivation = %s,
-                    zip_code = %s, state_code = %s,
-                    first_utm_source = %s, first_video_id = %s,
-                    unsubscribed = %s, bounced = %s, complained = %s,
-                    owned_products = %s, tags = %s, updated_at = NOW()
-                WHERE id = %s
-                """,
-                (
-                    fields["name"], fields["phone"], fields["company"], fields["why_motivation"],
-                    fields["zip_code"], fields["state_code"],
-                    fields["first_utm_source"], fields["first_video_id"],
-                    fields["unsubscribed"], fields["bounced"], fields["complained"],
-                    Json(owned), Json(tags), primary["id"],
-                ),
-            )
+            cur.execute(f"UPDATE contacts SET {set_sql} WHERE id = %s", (*[fields[k] for k in cols], Json(owned), Json(tags), primary["id"]))
     return merged_count
 
 
@@ -334,7 +306,7 @@ def compute_lifecycle_status(
 
     owned = {str(p) for p in (contact.get("owned_products") or [])}
     paid_orders = [o for o in orders if str(o.get("status") or "").lower() == "paid"]
-    if (owned & _AI_STACK_SKUS) or any(str(o.get("mode") or "") == "subscription" for o in paid_orders):
+    if (owned & _AI_STACK_SKU_SET) or any(str(o.get("mode") or "") == "subscription" for o in paid_orders):
         return "vip_retainer"
     if owned or paid_orders:
         return "customer"
@@ -426,33 +398,68 @@ def quarantine_and_update_statuses(conn, *, dry_run: bool = False) -> dict[str, 
     }
 
 
+def check_studio_health(conn, cfg: dict[str, Any] | None = None, *, dry_run: bool = False) -> dict[str, Any]:
+    """Check launchd exit codes, live API probes, and DB liveness; alert only on ok->degraded transition."""
+    issues: list[str] = []
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            db_ok = True
+    except Exception as exc:
+        db_ok = False
+        issues.append(f"db_error:{exc}")
+    launchd_bad: dict[str, int] = {}
+    try:
+        proc = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=5)
+        for ln in proc.stdout.splitlines():
+            parts = ln.split()
+            if len(parts) >= 3 and parts[2].startswith(("com.premiumpin.sealcoat_", "com.premiumpin.scg_")) and parts[1].lstrip("-").isdigit() and int(parts[1]) != 0:
+                launchd_bad[parts[2]] = int(parts[1])
+    except Exception as exc:
+        issues.append(f"launchctl_error:{exc}")
+    if launchd_bad:
+        issues.append(f"launchd_nonzero:{launchd_bad}")
+    probes: dict[str, int] = {}
+    for url, ok_codes in (("https://thesealcoatguru.com/api/fulfill", (200, 403)), ("https://thesealcoatguru.com/api/lead", (200,))):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=8) as resp:
+                code = resp.status
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+        except Exception:
+            code = 0
+        probes[url] = code
+        if code not in ok_codes:
+            issues.append(f"probe_failed:{url}={code}")
+    state = "ok" if not issues else "degraded"
+    prev = WATCHDOG_STATE_FILE.read_text(encoding="utf-8").strip() if WATCHDOG_STATE_FILE.is_file() else "ok"
+    alerted = False
+    if not dry_run:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        WATCHDOG_STATE_FILE.write_text(state, encoding="utf-8")
+        if state == "degraded" and prev != "degraded" and cfg and cfg.get("resend_api_key"):
+            msg = json.dumps({"state": state, "issues": issues, "probes": probes, "launchd_bad": launchd_bad}, indent=2)
+            alerted, _, _, _ = send_via_resend(cfg, to_email=cfg["alert_email"], subject="[SCG Watchdog] Studio health degraded", text_body=msg, html_body=f"<pre>{msg}</pre>")
+    return {"ok": state == "ok", "state": state, "db_ok": db_ok, "launchd_bad": launchd_bad, "probes": probes, "issues": issues, "alerted": alerted}
+
+
 def run_daily_hygiene(
     conn,
     *,
     prospects_path: Path = DEFAULT_PROSPECTS_PATH,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
     followup_path: Path = DEFAULT_FOLLOWUP_PATH,
+    cfg: dict[str, Any] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     ensure_schema(conn)
-    sponsor_res = sync_sponsors(
-        conn,
-        prospects_path=prospects_path,
-        ledger_path=ledger_path,
-        followup_path=followup_path,
-        dry_run=dry_run,
-    )
+    sponsor_res = sync_sponsors(conn, prospects_path=prospects_path, ledger_path=ledger_path, followup_path=followup_path, dry_run=dry_run)
     merged = dedup_and_merge_contacts(conn, dry_run=dry_run)
     status_res = quarantine_and_update_statuses(conn, dry_run=dry_run)
-    summary = {
-        "ok": True,
-        "dry_run": dry_run,
-        "sponsor_sync": sponsor_res,
-        "duplicates_merged": merged,
-        **status_res,
-    }
+    watchdog = check_studio_health(conn, cfg, dry_run=dry_run)
+    summary = {"ok": watchdog["ok"], "dry_run": dry_run, "sponsor_sync": sponsor_res, "duplicates_merged": merged, "watchdog": watchdog, **status_res}
     if not dry_run:
-        record_health_check(conn, ok=True, metrics={"daily_hygiene": summary}, remediations=[])
+        record_health_check(conn, ok=watchdog["ok"], metrics={"daily_hygiene": summary}, remediations=[])
         conn.commit()
     return summary
 
@@ -465,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
     dry = bool(args.dry_run) or not bool(args.run)
     cfg = load_config()
     with connect(cfg) as conn:
-        res = run_daily_hygiene(conn, dry_run=dry)
+        res = run_daily_hygiene(conn, cfg=cfg, dry_run=dry)
     print(json.dumps(res, indent=2))
     return 0
 

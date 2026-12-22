@@ -15,11 +15,7 @@ from typing import Any
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
-from crm_templates import (
-    all_ab_seed_rows,
-    expand_product_equivalents,
-    normalize_owned_products,
-)
+from crm_templates import all_ab_seed_rows, expand_product_equivalents
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
@@ -183,29 +179,28 @@ def _merge_unique_list(existing: Any, additions: list[str]) -> list[str]:
     return out
 
 
+def _ra_meta(table: str, *, require_writable: bool = False) -> dict[str, Any]:
+    if table not in RA_TABLES:
+        raise KeyError(table)
+    meta = RA_TABLES[table]
+    if require_writable and not meta["writable"]:
+        raise PermissionError(f"Table {table} is read-only")
+    return meta
+
+
 def cancel_pending_deliveries(conn, email: str, reason: str, lane: str | None = None) -> int:
     clean = _clean_email(email)
     if not clean:
         return 0
     with conn.cursor() as cur:
-        if lane:
-            cur.execute(
-                """
-                UPDATE email_deliveries
-                SET status = 'cancelled', last_error = %s
-                WHERE email = %s AND lane = %s AND status IN ('queued', 'retry')
-                """,
-                (reason, clean, lane),
-            )
-        else:
-            cur.execute(
-                """
-                UPDATE email_deliveries
-                SET status = 'cancelled', last_error = %s
-                WHERE email = %s AND status IN ('queued', 'retry')
-                """,
-                (reason, clean),
-            )
+        cur.execute(
+            """
+            UPDATE email_deliveries
+            SET status = 'cancelled', last_error = %s
+            WHERE email = %s AND status IN ('queued', 'retry') AND (%s IS NULL OR lane = %s)
+            """,
+            (reason, clean, lane, lane),
+        )
         return cur.rowcount
 
 
@@ -240,117 +235,77 @@ def record_event(
 
 
 def upsert_contact(conn, data: dict[str, Any]) -> dict[str, Any]:
-    """Idempotently create or update a contact preserving first-touch attribution."""
+    """Atomically create or update a contact preserving first-touch attribution."""
     email = _clean_email(data.get("email"))
     if not email or "@" not in email:
         raise ValueError("Valid email is required for contact upsert")
-
-    new_owned = [str(x).strip() for x in (data.get("owned_products") or []) if str(x).strip()]
-    new_tags = [str(x).strip() for x in (data.get("tags") or []) if str(x).strip()]
-
+    new_owned = _merge_unique_list([], [str(x).strip() for x in (data.get("owned_products") or []) if str(x).strip()])
+    new_tags = _merge_unique_list([], [str(x).strip() for x in (data.get("tags") or []) if str(x).strip()])
+    role_val = _clean_str(data.get("role"), 60) or "unknown"
+    utm_src = _clean_str(data.get("utm_source") or data.get("first_utm_source"), 120)
+    vid = _clean_str(data.get("video_id") or data.get("first_video_id"), 60)
     with conn.cursor() as cur:
-        cur.execute("SELECT * FROM contacts WHERE email = %s", (email,))
-        existing = cur.fetchone()
-
-        if existing is None:
-            cur.execute(
-                """
-                INSERT INTO contacts (
-                    email, name, phone, company, role, why_motivation,
-                    zip_code, state_code,
-                    first_utm_source, first_utm_medium, first_utm_campaign,
-                    first_utm_content, first_video_id, first_landing_page,
-                    first_referrer, last_utm_source, last_video_id,
-                    unsubscribed, bounced, complained,
-                    owned_products, tags
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s,
-                    %s, %s,
-                    %s, %s, %s,
-                    %s, %s, %s,
-                    %s, %s, %s,
-                    %s, %s, %s,
-                    %s, %s
-                )
-                RETURNING *
-                """,
-                (
-                    email,
-                    _clean_str(data.get("name"), 200),
-                    _clean_str(data.get("phone"), 60),
-                    _clean_str(data.get("company"), 200),
-                    _clean_str(data.get("role"), 60) or "unknown",
-                    _clean_str(data.get("why_motivation"), 200),
-                    _clean_str(data.get("zip_code"), 20),
-                    _clean_str(data.get("state_code"), 10),
-                    _clean_str(data.get("utm_source") or data.get("first_utm_source"), 120),
-                    _clean_str(data.get("utm_medium") or data.get("first_utm_medium"), 120),
-                    _clean_str(data.get("utm_campaign") or data.get("first_utm_campaign"), 160),
-                    _clean_str(data.get("utm_content") or data.get("first_utm_content"), 160),
-                    _clean_str(data.get("video_id") or data.get("first_video_id"), 60),
-                    _clean_str(data.get("landing_page") or data.get("first_landing_page"), 300),
-                    _clean_str(data.get("referrer") or data.get("first_referrer"), 300),
-                    _clean_str(data.get("utm_source") or data.get("last_utm_source"), 120),
-                    _clean_str(data.get("video_id") or data.get("last_video_id"), 60),
-                    bool(data.get("unsubscribed", False)),
-                    bool(data.get("bounced", False)),
-                    bool(data.get("complained", False)),
-                    Json(_merge_unique_list([], new_owned)),
-                    Json(_merge_unique_list([], new_tags)),
-                ),
-            )
-            return dict(cur.fetchone())
-
-        merged_owned = _merge_unique_list(existing.get("owned_products"), new_owned)
-        merged_tags = _merge_unique_list(existing.get("tags"), new_tags)
-        new_role = _clean_str(data.get("role"), 60)
-        resolved_role = existing["role"]
-        if new_role and new_role != "unknown" and (not resolved_role or resolved_role == "unknown"):
-            resolved_role = new_role
-
         cur.execute(
             """
-            UPDATE contacts
-            SET
-                name = COALESCE(%s, name),
-                phone = COALESCE(%s, phone),
-                company = COALESCE(%s, company),
-                role = %s,
-                why_motivation = COALESCE(%s, why_motivation),
-                zip_code = COALESCE(%s, zip_code),
-                state_code = COALESCE(%s, state_code),
-                first_utm_source = COALESCE(first_utm_source, %s),
-                first_utm_medium = COALESCE(first_utm_medium, %s),
-                first_utm_campaign = COALESCE(first_utm_campaign, %s),
-                first_utm_content = COALESCE(first_utm_content, %s),
-                first_video_id = COALESCE(first_video_id, %s),
-                first_landing_page = COALESCE(first_landing_page, %s),
-                first_referrer = COALESCE(first_referrer, %s),
-                last_utm_source = COALESCE(%s, last_utm_source),
-                last_video_id = COALESCE(%s, last_video_id),
-                unsubscribed = unsubscribed OR %s,
-                bounced = bounced OR %s,
-                complained = complained OR %s,
-                owned_products = %s,
-                tags = %s,
+            INSERT INTO contacts (
+                email, name, phone, company, role, why_motivation, zip_code, state_code,
+                first_utm_source, first_utm_medium, first_utm_campaign, first_utm_content,
+                first_video_id, first_landing_page, first_referrer, last_utm_source, last_video_id,
+                unsubscribed, bounced, complained, owned_products, tags
+            )
+            VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (email) DO UPDATE SET
+                name = COALESCE(EXCLUDED.name, contacts.name),
+                phone = COALESCE(EXCLUDED.phone, contacts.phone),
+                company = COALESCE(EXCLUDED.company, contacts.company),
+                role = CASE
+                    WHEN (contacts.role IS NULL OR contacts.role = '' OR contacts.role = 'unknown')
+                         AND EXCLUDED.role <> 'unknown'
+                    THEN EXCLUDED.role ELSE contacts.role END,
+                why_motivation = COALESCE(EXCLUDED.why_motivation, contacts.why_motivation),
+                zip_code = COALESCE(EXCLUDED.zip_code, contacts.zip_code),
+                state_code = COALESCE(EXCLUDED.state_code, contacts.state_code),
+                first_utm_source = COALESCE(contacts.first_utm_source, EXCLUDED.first_utm_source),
+                first_utm_medium = COALESCE(contacts.first_utm_medium, EXCLUDED.first_utm_medium),
+                first_utm_campaign = COALESCE(contacts.first_utm_campaign, EXCLUDED.first_utm_campaign),
+                first_utm_content = COALESCE(contacts.first_utm_content, EXCLUDED.first_utm_content),
+                first_video_id = COALESCE(contacts.first_video_id, EXCLUDED.first_video_id),
+                first_landing_page = COALESCE(contacts.first_landing_page, EXCLUDED.first_landing_page),
+                first_referrer = COALESCE(contacts.first_referrer, EXCLUDED.first_referrer),
+                last_utm_source = COALESCE(EXCLUDED.last_utm_source, contacts.last_utm_source),
+                last_video_id = COALESCE(EXCLUDED.last_video_id, contacts.last_video_id),
+                unsubscribed = contacts.unsubscribed OR EXCLUDED.unsubscribed,
+                bounced = contacts.bounced OR EXCLUDED.bounced,
+                complained = contacts.complained OR EXCLUDED.complained,
+                owned_products = (
+                    SELECT COALESCE(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb)
+                    FROM jsonb_array_elements_text(COALESCE(contacts.owned_products, '[]'::jsonb) || EXCLUDED.owned_products) AS elem
+                ),
+                tags = (
+                    SELECT COALESCE(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb)
+                    FROM jsonb_array_elements_text(COALESCE(contacts.tags, '[]'::jsonb) || EXCLUDED.tags) AS elem
+                ),
                 updated_at = NOW()
-            WHERE id = %s
             RETURNING *
             """,
             (
+                email,
                 _clean_str(data.get("name"), 200),
                 _clean_str(data.get("phone"), 60),
                 _clean_str(data.get("company"), 200),
-                resolved_role or "unknown",
+                role_val,
                 _clean_str(data.get("why_motivation"), 200),
                 _clean_str(data.get("zip_code"), 20),
                 _clean_str(data.get("state_code"), 10),
-                _clean_str(data.get("utm_source") or data.get("first_utm_source"), 120),
+                utm_src,
                 _clean_str(data.get("utm_medium") or data.get("first_utm_medium"), 120),
                 _clean_str(data.get("utm_campaign") or data.get("first_utm_campaign"), 160),
                 _clean_str(data.get("utm_content") or data.get("first_utm_content"), 160),
-                _clean_str(data.get("video_id") or data.get("first_video_id"), 60),
+                vid,
                 _clean_str(data.get("landing_page") or data.get("first_landing_page"), 300),
                 _clean_str(data.get("referrer") or data.get("first_referrer"), 300),
                 _clean_str(data.get("utm_source") or data.get("last_utm_source"), 120),
@@ -358,9 +313,8 @@ def upsert_contact(conn, data: dict[str, Any]) -> dict[str, Any]:
                 bool(data.get("unsubscribed", False)),
                 bool(data.get("bounced", False)),
                 bool(data.get("complained", False)),
-                Json(merged_owned),
-                Json(merged_tags),
-                existing["id"],
+                Json(new_owned),
+                Json(new_tags),
             ),
         )
         return dict(cur.fetchone())
@@ -388,97 +342,60 @@ def upsert_deal(
         meta["stripe_session_id"] = sid
 
     with conn.cursor() as cur:
-        def _update_existing(existing_row: Any) -> dict[str, Any]:
-            merged_codes = _merge_unique_list(existing_row.get("package_codes"), codes)
+        target_row = None
+        if sid:
+            cur.execute("SELECT * FROM deals WHERE metadata->>'stripe_session_id' = %s LIMIT 1", (sid,))
+            target_row = cur.fetchone()
+            if not target_row and close_open_pipeline:
+                cur.execute(
+                    "SELECT * FROM deals WHERE contact_id = %s AND pipeline = %s AND stage NOT IN ('won', 'lost') ORDER BY id DESC LIMIT 1",
+                    (contact_id, pipeline),
+                )
+                target_row = cur.fetchone()
+        else:
+            cur.execute(
+                "SELECT * FROM deals WHERE contact_id = %s AND pipeline = %s AND stage NOT IN ('won', 'lost') ORDER BY id DESC LIMIT 1",
+                (contact_id, pipeline),
+            )
+            target_row = cur.fetchone()
+
+        if target_row:
             cur.execute(
                 """
                 UPDATE deals
-                SET stage = %s,
-                    package_codes = %s,
-                    value_cents = GREATEST(value_cents, %s),
-                    recurring_cents = GREATEST(recurring_cents, %s),
-                    source_video_id = COALESCE(source_video_id, %s),
-                    notes = COALESCE(%s, notes),
-                    metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb,
-                    updated_at = NOW()
-                WHERE id = %s
-                RETURNING *
+                SET stage = %s, package_codes = %s, value_cents = GREATEST(value_cents, %s),
+                    recurring_cents = GREATEST(recurring_cents, %s), source_video_id = COALESCE(source_video_id, %s),
+                    notes = COALESCE(%s, notes), metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb, updated_at = NOW()
+                WHERE id = %s RETURNING *
                 """,
-                (
-                    stage,
-                    Json(merged_codes),
-                    int(value_cents),
-                    int(recurring_cents),
-                    source_video_id,
-                    notes,
-                    Json(meta),
-                    existing_row["id"],
-                ),
+                (stage, Json(_merge_unique_list(target_row.get("package_codes"), codes)), int(value_cents), int(recurring_cents), source_video_id, notes, Json(meta), target_row["id"]),
             )
             return dict(cur.fetchone())
 
-        if sid:
-            cur.execute("SELECT * FROM deals WHERE metadata->>'stripe_session_id' = %s LIMIT 1", (sid,))
-            by_sid = cur.fetchone()
-            if by_sid:
-                return _update_existing(by_sid)
-
-            if close_open_pipeline:
-                cur.execute(
-                    """
-                    SELECT * FROM deals
-                    WHERE contact_id = %s AND pipeline = %s AND stage NOT IN ('won', 'lost')
-                    ORDER BY id DESC LIMIT 1
-                    """,
-                    (contact_id, pipeline),
-                )
-                open_deal = cur.fetchone()
-                if open_deal:
-                    return _update_existing(open_deal)
-
-            cur.execute(
-                """
-                INSERT INTO deals (
-                    contact_id, pipeline, stage, package_codes,
-                    value_cents, recurring_cents, source_video_id, notes, metadata
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT ((metadata->>'stripe_session_id'))
-                    WHERE metadata->>'stripe_session_id' IS NOT NULL AND metadata->>'stripe_session_id' <> ''
-                DO UPDATE SET
-                    stage = EXCLUDED.stage,
-                    package_codes = (
-                        SELECT COALESCE(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb)
-                        FROM jsonb_array_elements_text(deals.package_codes || EXCLUDED.package_codes) AS elem
-                    ),
-                    value_cents = GREATEST(deals.value_cents, EXCLUDED.value_cents),
-                    recurring_cents = GREATEST(deals.recurring_cents, EXCLUDED.recurring_cents),
-                    source_video_id = COALESCE(deals.source_video_id, EXCLUDED.source_video_id),
-                    notes = COALESCE(EXCLUDED.notes, deals.notes),
-                    metadata = COALESCE(deals.metadata, '{}'::jsonb) || EXCLUDED.metadata,
-                    updated_at = NOW()
-                RETURNING *
-                """,
-                (contact_id, pipeline, stage, Json(codes), int(value_cents), int(recurring_cents), source_video_id, notes, Json(meta)),
-            )
-            return dict(cur.fetchone())
-
-        cur.execute(
-            "SELECT * FROM deals WHERE contact_id = %s AND pipeline = %s ORDER BY id DESC LIMIT 1",
-            (contact_id, pipeline),
-        )
-        existing = cur.fetchone()
-        if existing and existing["stage"] not in ("won", "lost"):
-            return _update_existing(existing)
-
-        cur.execute(
+        conflict_sql = (
             """
-            INSERT INTO deals (
-                contact_id, pipeline, stage, package_codes,
-                value_cents, recurring_cents, source_video_id, notes, metadata
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING *
+            ON CONFLICT ((metadata->>'stripe_session_id'))
+                WHERE metadata->>'stripe_session_id' IS NOT NULL AND metadata->>'stripe_session_id' <> ''
+            DO UPDATE SET
+                stage = EXCLUDED.stage,
+                package_codes = (
+                    SELECT COALESCE(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb)
+                    FROM jsonb_array_elements_text(deals.package_codes || EXCLUDED.package_codes) AS elem
+                ),
+                value_cents = GREATEST(deals.value_cents, EXCLUDED.value_cents),
+                recurring_cents = GREATEST(deals.recurring_cents, EXCLUDED.recurring_cents),
+                source_video_id = COALESCE(deals.source_video_id, EXCLUDED.source_video_id),
+                notes = COALESCE(EXCLUDED.notes, deals.notes),
+                metadata = COALESCE(deals.metadata, '{}'::jsonb) || EXCLUDED.metadata,
+                updated_at = NOW()
+            """
+            if sid
+            else ""
+        )
+        cur.execute(
+            f"""
+            INSERT INTO deals (contact_id, pipeline, stage, package_codes, value_cents, recurring_cents, source_video_id, notes, metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) {conflict_sql} RETURNING *
             """,
             (contact_id, pipeline, stage, Json(codes), int(value_cents), int(recurring_cents), source_video_id, notes, Json(meta)),
         )
@@ -580,7 +497,7 @@ def upsert_order(conn, data: dict[str, Any]) -> dict[str, Any]:
 
         if status == "paid":
             cancel_pending_deliveries(conn, email, "order_paid", lane="abandoned_checkout")
-            # Attribute conversion to the most recent sent email delivery within 14 days (if unattributed).
+            # Attribute conversion to the most recent sent email delivery within 14 days (at most once per session_id).
             cur.execute(
                 """
                 SELECT id, lane, step_id, variant_id
@@ -589,10 +506,11 @@ def upsert_order(conn, data: dict[str, Any]) -> dict[str, Any]:
                   AND status = 'sent'
                   AND converted_order_id IS NULL
                   AND sent_at >= NOW() - INTERVAL '14 days'
+                  AND NOT EXISTS (SELECT 1 FROM email_deliveries WHERE converted_order_id = %s)
                 ORDER BY sent_at DESC
                 LIMIT 1
                 """,
-                (email,),
+                (email, session_id),
             )
             delivery = cur.fetchone()
             if delivery:
@@ -731,53 +649,26 @@ def apply_resend_event(conn, event_payload: dict[str, Any]) -> dict[str, Any]:
                 if not email:
                     email = delivery["email"]
 
-        if ev_type in ("email.delivered", "delivered") and delivery:
-            if delivery["status"] in ("queued", "retry"):
-                cur.execute(
-                    "UPDATE email_deliveries SET status = 'sent', sent_at = COALESCE(sent_at, NOW()), last_error = NULL WHERE id = %s",
-                    (delivery["id"],),
-                )
-        elif ev_type in ("email.opened", "opened") and delivery:
-            if delivery["opened_at"] is None:
-                cur.execute("UPDATE email_deliveries SET opened_at = NOW() WHERE id = %s", (delivery["id"],))
-                cur.execute(
-                    "UPDATE ab_variants SET opens = opens + 1 WHERE lane = %s AND step_id = %s AND variant_id = %s",
-                    (delivery["lane"], delivery["step_id"], delivery["variant_id"]),
-                )
-        elif ev_type in ("email.clicked", "clicked") and delivery:
-            if delivery["clicked_at"] is None:
-                cur.execute("UPDATE email_deliveries SET clicked_at = NOW() WHERE id = %s", (delivery["id"],))
-                cur.execute(
-                    "UPDATE ab_variants SET clicks = clicks + 1 WHERE lane = %s AND step_id = %s AND variant_id = %s",
-                    (delivery["lane"], delivery["step_id"], delivery["variant_id"]),
-                )
-        elif ev_type in ("email.bounced", "bounced"):
-            if delivery:
-                cur.execute(
-                    "UPDATE email_deliveries SET status = 'bounced', bounced_at = COALESCE(bounced_at, NOW()) WHERE id = %s",
-                    (delivery["id"],),
-                )
+        if ev_type in ("email.delivered", "delivered") and delivery and delivery["status"] in ("queued", "retry"):
+            cur.execute("UPDATE email_deliveries SET status = 'sent', sent_at = COALESCE(sent_at, NOW()), last_error = NULL WHERE id = %s", (delivery["id"],))
+        elif ev_type in ("email.opened", "opened", "email.clicked", "clicked") and delivery:
+            ts_col, metric_col = ("opened_at", "opens") if "open" in ev_type else ("clicked_at", "clicks")
+            if delivery[ts_col] is None:
+                cur.execute(f"UPDATE email_deliveries SET {ts_col} = NOW() WHERE id = %s", (delivery["id"],))
+                cur.execute(f"UPDATE ab_variants SET {metric_col} = {metric_col} + 1 WHERE lane = %s AND step_id = %s AND variant_id = %s", (delivery["lane"], delivery["step_id"], delivery["variant_id"]))
+        elif ev_type in ("email.bounced", "bounced", "email.complained", "complained", "email.unsubscribed", "unsubscribed", "unsubscribe"):
+            supp_map = {
+                "bounced": ("bounced", "bounced_at", "bounced = TRUE"),
+                "complained": ("complained", "complained_at", "complained = TRUE, unsubscribed = TRUE"),
+                "unsub": (None, None, "unsubscribed = TRUE"),
+            }
+            key = "bounced" if "bounce" in ev_type else ("complained" if "complain" in ev_type else "unsub")
+            d_status, d_ts, c_set = supp_map[key]
+            if delivery and d_status:
+                cur.execute(f"UPDATE email_deliveries SET status = %s, {d_ts} = COALESCE({d_ts}, NOW()) WHERE id = %s", (d_status, delivery["id"]))
             if email:
-                cur.execute("UPDATE contacts SET bounced = TRUE, updated_at = NOW() WHERE email = %s", (email,))
-                cancel_pending_deliveries(conn, email, "bounced")
-                updated["suppressed"] = True
-        elif ev_type in ("email.complained", "complained"):
-            if delivery:
-                cur.execute(
-                    "UPDATE email_deliveries SET status = 'complained', complained_at = COALESCE(complained_at, NOW()) WHERE id = %s",
-                    (delivery["id"],),
-                )
-            if email:
-                cur.execute(
-                    "UPDATE contacts SET complained = TRUE, unsubscribed = TRUE, updated_at = NOW() WHERE email = %s",
-                    (email,),
-                )
-                cancel_pending_deliveries(conn, email, "complained")
-                updated["suppressed"] = True
-        elif ev_type in ("email.unsubscribed", "unsubscribed", "unsubscribe"):
-            if email:
-                cur.execute("UPDATE contacts SET unsubscribed = TRUE, updated_at = NOW() WHERE email = %s", (email,))
-                cancel_pending_deliveries(conn, email, "unsubscribed")
+                cur.execute(f"UPDATE contacts SET {c_set}, updated_at = NOW() WHERE email = %s", (email,))
+                cancel_pending_deliveries(conn, email, d_status or "unsubscribed")
                 updated["suppressed"] = True
 
     return updated
@@ -967,67 +858,53 @@ def revenue_by_video(conn) -> list[dict[str, Any]]:
 
 def funnel_health(conn) -> dict[str, Any]:
     with conn.cursor() as cur:
-        cur.execute("SELECT COUNT(*) AS n FROM contacts")
-        contacts_n = int(cur.fetchone()["n"])
-        cur.execute("SELECT COUNT(*) AS n FROM contacts WHERE unsubscribed OR bounced OR complained")
-        suppressed_n = int(cur.fetchone()["n"])
-        cur.execute("SELECT COUNT(*) AS n FROM deals")
-        deals_n = int(cur.fetchone()["n"])
         cur.execute(
             """
             SELECT
-                COUNT(*) FILTER (WHERE status = 'paid') AS paid_orders,
-                COUNT(*) FILTER (WHERE status = 'open') AS open_orders,
-                COUNT(*) FILTER (WHERE status = 'expired') AS expired_orders,
-                COUNT(*) FILTER (WHERE status = 'refunded') AS refunded_orders,
-                COALESCE(SUM(amount_cents) FILTER (WHERE status = 'paid'), 0) AS total_revenue_cents
-            FROM orders
+                (SELECT COUNT(*) FROM contacts) AS contacts_n,
+                (SELECT COUNT(*) FROM contacts WHERE unsubscribed OR bounced OR complained) AS suppressed_n,
+                (SELECT COUNT(*) FROM deals) AS deals_n,
+                (SELECT COUNT(*) FROM dead_letter_queue WHERE resolved_at IS NULL) AS dlq_open,
+                (SELECT COUNT(*) FROM events) AS events_n,
+                (SELECT COUNT(*) FROM orders WHERE status = 'paid') AS paid_orders,
+                (SELECT COUNT(*) FROM orders WHERE status = 'open') AS open_orders,
+                (SELECT COUNT(*) FROM orders WHERE status = 'expired') AS expired_orders,
+                (SELECT COUNT(*) FROM orders WHERE status = 'refunded') AS refunded_orders,
+                (SELECT COALESCE(SUM(amount_cents), 0) FROM orders WHERE status = 'paid') AS total_revenue_cents,
+                (SELECT COUNT(*) FROM email_deliveries WHERE status = 'sent') AS sent_n,
+                (SELECT COUNT(*) FROM email_deliveries WHERE status = 'retry') AS retry_n,
+                (SELECT COUNT(*) FROM email_deliveries WHERE status = 'bounced') AS bounced_n,
+                (SELECT COUNT(*) FROM email_deliveries WHERE opened_at IS NOT NULL) AS opened_n,
+                (SELECT COUNT(*) FROM email_deliveries WHERE clicked_at IS NOT NULL) AS clicked_n
             """
         )
-        ord_row = cur.fetchone()
-        cur.execute(
-            """
-            SELECT
-                COUNT(*) FILTER (WHERE status = 'sent') AS sent_n,
-                COUNT(*) FILTER (WHERE status = 'retry') AS retry_n,
-                COUNT(*) FILTER (WHERE status = 'bounced') AS bounced_n,
-                COUNT(*) FILTER (WHERE opened_at IS NOT NULL) AS opened_n,
-                COUNT(*) FILTER (WHERE clicked_at IS NOT NULL) AS clicked_n
-            FROM email_deliveries
-            """
-        )
-        em_row = cur.fetchone()
-        cur.execute("SELECT COUNT(*) AS n FROM dead_letter_queue WHERE resolved_at IS NULL")
-        dlq_open = int(cur.fetchone()["n"])
-        cur.execute("SELECT COUNT(*) AS n FROM events")
-        events_n = int(cur.fetchone()["n"])
+        m = cur.fetchone()
         cur.execute("SELECT lane, step_id, variant_id, subject, sends, opens, clicks, conversions, revenue_cents FROM ab_variants ORDER BY lane, step_id, variant_id")
         ab_rows = [dict(x) for x in cur.fetchall()]
         cur.execute("SELECT checked_at, ok, metrics, remediations FROM health_checks ORDER BY id DESC LIMIT 1")
         hc = cur.fetchone()
-        cur.execute(
-            "SELECT lifecycle_status, COUNT(*) AS n FROM contacts GROUP BY lifecycle_status ORDER BY lifecycle_status"
-        )
+        cur.execute("SELECT lifecycle_status, COUNT(*) AS n FROM contacts GROUP BY lifecycle_status ORDER BY lifecycle_status")
         status_counts = {str(r["lifecycle_status"]): int(r["n"]) for r in cur.fetchall()}
 
+    rev_cents = int(m["total_revenue_cents"] or 0)
     return {
-        "contacts": contacts_n,
-        "suppressed_contacts": suppressed_n,
+        "contacts": int(m["contacts_n"] or 0),
+        "suppressed_contacts": int(m["suppressed_n"] or 0),
         "status_counts": status_counts,
-        "deals": deals_n,
-        "events": events_n,
-        "paid_orders": int(ord_row["paid_orders"] or 0),
-        "open_orders": int(ord_row["open_orders"] or 0),
-        "expired_orders": int(ord_row["expired_orders"] or 0),
-        "refunded_orders": int(ord_row["refunded_orders"] or 0),
-        "total_revenue_cents": int(ord_row["total_revenue_cents"] or 0),
-        "total_revenue_usd": round(int(ord_row["total_revenue_cents"] or 0) / 100.0, 2),
-        "emails_sent": int(em_row["sent_n"] or 0),
-        "emails_retry": int(em_row["retry_n"] or 0),
-        "emails_bounced": int(em_row["bounced_n"] or 0),
-        "emails_opened": int(em_row["opened_n"] or 0),
-        "emails_clicked": int(em_row["clicked_n"] or 0),
-        "dlq_open": dlq_open,
+        "deals": int(m["deals_n"] or 0),
+        "events": int(m["events_n"] or 0),
+        "paid_orders": int(m["paid_orders"] or 0),
+        "open_orders": int(m["open_orders"] or 0),
+        "expired_orders": int(m["expired_orders"] or 0),
+        "refunded_orders": int(m["refunded_orders"] or 0),
+        "total_revenue_cents": rev_cents,
+        "total_revenue_usd": round(rev_cents / 100.0, 2),
+        "emails_sent": int(m["sent_n"] or 0),
+        "emails_retry": int(m["retry_n"] or 0),
+        "emails_bounced": int(m["bounced_n"] or 0),
+        "emails_opened": int(m["opened_n"] or 0),
+        "emails_clicked": int(m["clicked_n"] or 0),
+        "dlq_open": int(m["dlq_open"] or 0),
         "ab_variants": ab_rows,
         "last_health_check": dict(hc) if hc else None,
     }
@@ -1053,9 +930,7 @@ def ra_list(
     sort_order: str = "DESC",
     filters: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    if table not in RA_TABLES:
-        raise KeyError(table)
-    meta = RA_TABLES[table]
+    meta = _ra_meta(table)
     col = sort_field if (sort_field in meta["columns"]) else meta["default_sort"]
     order = "ASC" if str(sort_order).upper() == "ASC" else "DESC"
     limit = max(1, min(500, int(end) - int(start)))
@@ -1097,8 +972,7 @@ def _pk_where(table: str, record_id: str) -> tuple[str, list[Any]] | None:
 
 
 def ra_get_one(conn, table: str, record_id: str) -> dict[str, Any] | None:
-    if table not in RA_TABLES:
-        raise KeyError(table)
+    _ra_meta(table)
     clause = _pk_where(table, record_id)
     if not clause:
         return None
@@ -1110,35 +984,24 @@ def ra_get_one(conn, table: str, record_id: str) -> dict[str, Any] | None:
 
 
 def ra_create(conn, table: str, data: dict[str, Any]) -> dict[str, Any]:
-    if table not in RA_TABLES:
-        raise KeyError(table)
+    meta = _ra_meta(table, require_writable=(table != "contacts"))
     if table == "contacts":
         row = upsert_contact(conn, data)
         conn.commit()
         return _row_to_ra(table, row)
-    meta = RA_TABLES[table]
-    if not meta["writable"]:
-        raise PermissionError(f"Table {table} is read-only")
     cols = [k for k in data.keys() if k in meta["writable"]]
     if not cols:
         raise ValueError("No writable fields supplied")
     vals = [Json(data[c]) if c in JSONB_FIELDS else data[c] for c in cols]
     with conn.cursor() as cur:
-        cur.execute(
-            f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) RETURNING *",
-            vals,
-        )
+        cur.execute(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) RETURNING *", vals)
         row = dict(cur.fetchone())
     conn.commit()
     return _row_to_ra(table, row)
 
 
 def ra_update(conn, table: str, record_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
-    if table not in RA_TABLES:
-        raise KeyError(table)
-    meta = RA_TABLES[table]
-    if not meta["writable"]:
-        raise PermissionError(f"Table {table} is read-only")
+    meta = _ra_meta(table, require_writable=True)
     cols = [k for k in data.keys() if k in meta["writable"]]
     if not cols:
         return ra_get_one(conn, table, record_id)
@@ -1146,9 +1009,7 @@ def ra_update(conn, table: str, record_id: str, data: dict[str, Any]) -> dict[st
     if not clause:
         return None
     where_sql, pk_params = clause
-    set_sql = ", ".join(f"{c} = %s" for c in cols)
-    if "updated_at" in meta["columns"]:
-        set_sql += ", updated_at = NOW()"
+    set_sql = ", ".join(f"{c} = %s" for c in cols) + (", updated_at = NOW()" if "updated_at" in meta["columns"] else "")
     vals = [Json(data[c]) if c in JSONB_FIELDS else data[c] for c in cols]
     with conn.cursor() as cur:
         cur.execute(f"UPDATE {table} SET {set_sql} WHERE {where_sql} RETURNING *", vals + pk_params)
@@ -1158,10 +1019,7 @@ def ra_update(conn, table: str, record_id: str, data: dict[str, Any]) -> dict[st
 
 
 def ra_delete(conn, table: str, record_id: str) -> dict[str, Any] | None:
-    if table not in RA_TABLES:
-        raise KeyError(table)
-    if not RA_TABLES[table]["writable"]:
-        raise PermissionError(f"Table {table} is read-only")
+    _ra_meta(table, require_writable=True)
     clause = _pk_where(table, record_id)
     if not clause:
         return None

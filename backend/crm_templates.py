@@ -409,6 +409,98 @@ def _render_text(
     return "\n".join(lines)
 
 
+_HOMEOWNER_COPY: dict[str, tuple[list[str], str, str, list[tuple[str, str]]]] = {
+    "ho_day2": (
+        [
+            "Before any sealer touches your asphalt, prep makes or breaks the job. Edge the grass back cleanly, sweep and blow off dust, treat oil spots, and fill cracks first.",
+            "One rule most people miss: turn off lawn sprinklers 24 hours before and 24 hours after sealing so moisture does not ruin the bond.",
+        ],
+        "Get a Local Quote", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip",
+        [("Crack Filler Supplies on Amazon", AMAZON_CRACKFILL_URL)],
+    ),
+    "ho_day5": (
+        [
+            "Doing a single-car driveway yourself can save money if you already have a weekend free and the right brush or squeegee. Larger or sloped driveways usually look cleaner and cure faster with a local pro crew.",
+            "If you go the DIY route, pick solid tools once instead of fighting cheap rollers.",
+        ],
+        "See Recommended DIY Tools", AMAZON_HOMEOWNER_KIT_URL,
+        [("Request a Local Pro Quote", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip")],
+    ),
+    "ho_day9": (
+        [
+            "Tire marks and scuffing almost always come from driving on fresh sealer too early or laying coats too thick.",
+            "Follow the simple cure window every time: 24 hours to walk, 48 hours to drive. Give shaded spots extra patience when humidity sits high.",
+        ],
+        "Compare Local Driveway Pros", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip",
+        [("Watch Practical Guides on YouTube", "https://www.youtube.com/@BrettSchick_")],
+    ),
+    "ho_day14": (
+        [
+            "Working on your own driveway or just finished sealing it? Send over your raw clip and we will rate the prep, finish, and edges honestly.",
+            "If you would rather hand it off to a local contractor, drop your ZIP code for an estimate.",
+        ],
+        "Submit Your Driveway Video", f"{BASE_URL}/submit-video/?utm_source=email&utm_campaign=homeowner_drip",
+        [("Request a Quote", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip")],
+    ),
+}
+_CONTRACTOR_COPY: dict[str, list[str]] = {
+    "ct_day3": [
+        "A clean quote only pays off when the homeowner says yes. Walk the edges, note the sprinkler rule (24 hours before and 24 hours after) and cure rule (24 hours to walk, 48 hours to drive), and close with clear options on the spot.",
+    ],
+    "ct_day5": [
+        "Good crews run checklists, not memory. From morning blow-off to day-end cleanup, repeating the same steps protects your reputation and stops callbacks.",
+        "Inside the Sealcoat Guru Academy on Skool ($49/mo), contractors get crew SOPs, written feedback, and direct feedback from the field.",
+    ],
+    "ct_day9": [
+        "Waiting for word-of-mouth slows down every new route. Running clean 1080p sealcoating clips in local ads gets homeowners calling before your competitors even post.",
+        "Use QuoteIQ to track estimates fast (code J9CGJJGP), and grab ready-made unbranded ad packs if you want footage live today.",
+    ],
+    "ct_day14": [
+        "When you are spraying a driveway, you cannot pick up the phone. Every missed ring goes straight to the next company on Google.",
+        "Our Done-For-You AI Stack answers calls, texts back leads after carrier texting approval, and puts booked estimates straight on your calendar.",
+    ],
+    "ct_day21": [
+        "Want real feedback on your crew's work or fresh exposure for your local brand? Send raw job footage straight to our team.",
+        "We review prep, edges, squeegee/spray technique, and help pros sharpen every detail.",
+    ],
+}
+_AI_VSL_COPY: dict[str, tuple[list[str], str, str, str]] = {
+    "ai_hr4": (
+        [
+            "You requested details on The Sealcoat Guru AI Stack. Here is the direct page with the full walkthrough and live pricing for each module.",
+            "Start with the single piece that plugs your biggest leak — phone answering, talking website, or automated follow-up — or bundle the Full AI Stack.",
+        ],
+        "Watch the Walkthrough", "vsl", "Go Straight to Checkout ({sku})",
+    ),
+    "ai_day2": (
+        [
+            "Most driveway jobs are won by the first contractor who actually picks up. Missing just two residential calls a week costs far more than putting a 24/7 AI receptionist on the line.",
+            "Every call gets answered clearly, lead info is captured, and estimates hit your phone while you stay focused on spraying.",
+        ],
+        "Activate Your AI Stack", "checkout", "Review All Packages & Walkthrough",
+    ),
+    "ai_day5": (
+        [
+            "When we onboard a contractor, we handle the technical setup end-to-end — including local website, call routing, and carrier texting approval for follow-up messages.",
+            "You approve your pricing rules and we keep the leads moving.",
+        ],
+        "Start Checkout ({sku})", "checkout", "Compare Individual Modules",
+    ),
+    "ai_day10": (
+        [
+            "If you are tired of losing driveway quotes to voicemail, your direct activation link is ready below.",
+            "Pick the Full AI Stack or a single module and we will kick off onboarding right after checkout.",
+        ],
+        "Complete Setup ({sku})", "checkout", "See Full Details",
+    ),
+}
+_ABANDONED_COPY: dict[str, str] = {
+    "ab_hr1": "Looks like your checkout did not finish a little while ago. No pressure — we saved the link here in case your phone cut out or a job call pulled you away.",
+    "ab_hr24": "Just checking in on your saved Sealcoat Guru checkout. If you ran into a question about what is included or how delivery works, hit reply and ask us directly.",
+    "ab_hr72": "This is our last quick reminder with your saved checkout link. Jump back in anytime you are ready, or reply if you need help choosing the right option.",
+}
+
+
 def render_email(
     *,
     lane: str,
@@ -426,134 +518,40 @@ def render_email(
     greeting = f"Hey {first}," if first else "Hey there,"
 
     if lane == "homeowner":
-        if step_id == "ho_day2":
-            paragraphs = [
-                "Before any sealer touches your asphalt, prep makes or breaks the job. Edge the grass back cleanly, sweep and blow off dust, treat oil spots, and fill cracks first.",
-                "One rule most people miss: turn off lawn sprinklers 24 hours before and 24 hours after sealing so moisture does not ruin the bond.",
-            ]
-            cta_label, cta_url = "Get a Local Quote", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip"
-            extras = [("Crack Filler Supplies on Amazon", AMAZON_CRACKFILL_URL)]
-        elif step_id == "ho_day5":
-            paragraphs = [
-                "Doing a single-car driveway yourself can save money if you already have a weekend free and the right brush or squeegee. Larger or sloped driveways usually look cleaner and cure faster with a local pro crew.",
-                "If you go the DIY route, pick solid tools once instead of fighting cheap rollers.",
-            ]
-            cta_label, cta_url = "See Recommended DIY Tools", AMAZON_HOMEOWNER_KIT_URL
-            extras = [("Request a Local Pro Quote", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip")]
-        elif step_id == "ho_day9":
-            paragraphs = [
-                "Tire marks and scuffing almost always come from driving on fresh sealer too early or laying coats too thick.",
-                "Follow the simple cure window every time: 24 hours to walk, 48 hours to drive. Give shaded spots extra patience when humidity sits high.",
-            ]
-            cta_label, cta_url = "Compare Local Driveway Pros", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip"
-            extras = [("Watch Practical Guides on YouTube", "https://www.youtube.com/@BrettSchick_")]
-        else:
-            paragraphs = [
-                "Working on your own driveway or just finished sealing it? Send over your raw clip and we will rate the prep, finish, and edges honestly.",
-                "If you would rather hand it off to a local contractor, drop your ZIP code for an estimate.",
-            ]
-            cta_label, cta_url = "Submit Your Driveway Video", f"{BASE_URL}/submit-video/?utm_source=email&utm_campaign=homeowner_drip"
-            extras = [("Request a Quote", f"{BASE_URL}/quote/?utm_source=email&utm_campaign=homeowner_drip")]
-
+        paragraphs, cta_label, cta_url, extras = _HOMEOWNER_COPY.get(step_id, _HOMEOWNER_COPY["ho_day14"])
     elif lane == "contractor":
         why = resolve_why_hook(why_motivation)
-        step = STEP_MAP[(lane, step_id)]
-        offer_key, offer_label, offer_url = next_unowned_contractor_offer(owned_products, step.tier_key)
-
+        offer_key, offer_label, offer_url = next_unowned_contractor_offer(owned_products, STEP_MAP[(lane, step_id)].tier_key)
         if step_id == "ct_day1":
             paragraphs = [
-                why["hook"],
-                why["cta_note"],
+                why["hook"], why["cta_note"],
                 "If you have not locked in the numbers yet, start with the exact playbook we use for clean pricing, crew prep, and repeat driveway routes.",
             ]
         elif step_id == "ct_day3":
-            paragraphs = [
-                why["hook"],
-                "A clean quote only pays off when the homeowner says yes. Walk the edges, note the sprinkler rule (24 hours before and 24 hours after) and cure rule (24 hours to walk, 48 hours to drive), and close with clear options on the spot.",
-            ]
-        elif step_id == "ct_day5":
-            paragraphs = [
-                "Good crews run checklists, not memory. From morning blow-off to day-end cleanup, repeating the same steps protects your reputation and stops callbacks.",
-                "Inside the Sealcoat Guru Academy on Skool ($49/mo), contractors get crew SOPs, live Q&A, and direct feedback from the field.",
-            ]
-        elif step_id == "ct_day9":
-            paragraphs = [
-                "Waiting for word-of-mouth slows down every new route. Running clean 1080p sealcoating clips in local ads gets homeowners calling before your competitors even post.",
-                "Use QuoteIQ to track estimates fast (code J9CGJJGP), and grab ready-made unbranded ad packs if you want footage live today.",
-            ]
-        elif step_id == "ct_day14":
-            paragraphs = [
-                "When you are spraying a driveway, you cannot pick up the phone. Every missed ring goes straight to the next company on Google.",
-                "Our Done-For-You AI Stack answers calls, texts back leads after carrier texting approval, and puts booked estimates straight on your calendar.",
-            ]
+            paragraphs = [why["hook"], *_CONTRACTOR_COPY["ct_day3"]]
         else:
-            paragraphs = [
-                "Want real feedback on your crew's work or fresh exposure for your local brand? Send raw job footage straight to our team.",
-                "We review prep, edges, squeegee/spray technique, and help pros sharpen every detail.",
-            ]
-
+            paragraphs = _CONTRACTOR_COPY.get(step_id, _CONTRACTOR_COPY["ct_day21"])
         cta_label, cta_url = f"Next Step: {offer_label}", offer_url
-        extras = [
-            ("QuoteIQ Estimating App (code " + QUOTEIQ_CODE + ")", QUOTEIQ_URL),
+        extras = [(lbl, u) for lbl, u in (
+            (f"QuoteIQ Estimating App (code {QUOTEIQ_CODE})", QUOTEIQ_URL),
             ("Join Skool Academy ($49/mo)", SKOOL_URL),
             ("Patreon Support", PATREON_URL),
-        ]
-        # Avoid duplicating the exact primary CTA inside extras
-        extras = [(lbl, u) for lbl, u in extras if u != cta_url]
-
+        ) if u != cta_url]
     elif lane == "ai_vsl":
         chosen_sku = (sku or "SCG-FULL-AI-STACK").strip().upper()
-        if chosen_sku not in AI_STACK_SKUS:
-            chosen_sku = "SCG-FULL-AI-STACK"
+        chosen_sku = chosen_sku if chosen_sku in AI_STACK_SKUS else "SCG-FULL-AI-STACK"
         checkout_url = f"{BASE_URL}/api/checkout?sku={chosen_sku}&utm_source=email&utm_campaign=ai_vsl_drip"
         vsl_url = f"{BASE_URL}/ai-stack/?utm_source=email&utm_campaign=ai_vsl_drip"
-        if step_id == "ai_hr4":
-            paragraphs = [
-                "You requested details on The Sealcoat Guru AI Stack. Here is the direct page with the full walkthrough and live pricing for each module.",
-                "Start with the single piece that plugs your biggest leak — phone answering, talking website, or automated follow-up — or bundle the Full AI Stack.",
-            ]
-            cta_label, cta_url = "Watch the Walkthrough", vsl_url
-            extras = [(f"Go Straight to Checkout ({chosen_sku})", checkout_url)]
-        elif step_id == "ai_day2":
-            paragraphs = [
-                "Most driveway jobs are won by the first contractor who actually picks up. Missing just two residential calls a week costs far more than putting a 24/7 AI receptionist on the line.",
-                "Every call gets answered clearly, lead info is captured, and estimates hit your phone while you stay focused on spraying.",
-            ]
-            cta_label, cta_url = "Activate Your AI Stack", checkout_url
-            extras = [("Review All Packages & Walkthrough", vsl_url)]
-        elif step_id == "ai_day5":
-            paragraphs = [
-                "When we onboard a contractor, we handle the technical setup end-to-end — including local website, call routing, and carrier texting approval for follow-up messages.",
-                "You approve your pricing rules and we keep the leads moving.",
-            ]
-            cta_label, cta_url = f"Start Checkout ({chosen_sku})", checkout_url
-            extras = [("Compare Individual Modules", vsl_url)]
-        else:
-            paragraphs = [
-                "If you are tired of losing driveway quotes to voicemail, your direct activation link is ready below.",
-                "Pick the Full AI Stack or a single module and we will kick off onboarding right after checkout.",
-            ]
-            cta_label, cta_url = f"Complete Setup ({chosen_sku})", checkout_url
-            extras = [("See Full Details", vsl_url)]
-
+        paragraphs, cta_tpl, primary_kind, extra_tpl = _AI_VSL_COPY.get(step_id, _AI_VSL_COPY["ai_day10"])
+        cta_label = cta_tpl.format(sku=chosen_sku)
+        cta_url, alt_url = (vsl_url, checkout_url) if primary_kind == "vsl" else (checkout_url, vsl_url)
+        extras = [(extra_tpl.format(sku=chosen_sku), alt_url)]
     elif lane == "abandoned_checkout":
         chosen_sku = (sku or "blueprint_29").strip()
-        target_url = recovery_url or f"{BASE_URL}/api/checkout?sku={chosen_sku}&utm_source=email&utm_campaign=abandoned_checkout"
-        if step_id == "ab_hr1":
-            paragraphs = [
-                "Looks like your checkout did not finish a little while ago. No pressure — we saved the link here in case your phone cut out or a job call pulled you away.",
-            ]
-        elif step_id == "ab_hr24":
-            paragraphs = [
-                "Just checking in on your saved Sealcoat Guru checkout. If you ran into a question about what is included or how delivery works, hit reply and ask us directly.",
-            ]
-        else:
-            paragraphs = [
-                "This is our last quick reminder with your saved checkout link. Jump back in anytime you are ready, or reply if you need help choosing the right option.",
-            ]
-        cta_label, cta_url = "Return to Checkout", target_url
+        paragraphs = [_ABANDONED_COPY.get(step_id, _ABANDONED_COPY["ab_hr72"])]
+        cta_label = "Return to Checkout"
+        cta_url = recovery_url or f"{BASE_URL}/api/checkout?sku={chosen_sku}&utm_source=email&utm_campaign=abandoned_checkout"
         extras = [("Browse The Sealcoat Guru", f"{BASE_URL}/?utm_source=email&utm_campaign=abandoned_checkout")]
-
     else:
         raise ValueError(f"Unknown email lane: {lane}")
 

@@ -319,65 +319,40 @@ def make_handler(cfg: dict[str, Any]):
             if not path.startswith("/v1/ra/"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                 return
+            self._run_ra_mutation(path, "create")
+
+        def _run_ra_mutation(self, path: str, action: str) -> None:
             if not self._guard_local_api():
                 return
-            parts = self._ra_parts(path)
+            parts = self._ra_parts(path, need_id=(action != "create"))
             if not parts:
                 return
             try:
-                data = json.loads(self._read_body().decode("utf-8") or "{}")
+                data = json.loads(self._read_body().decode("utf-8") or "{}") if action != "delete" else {}
                 with connect(cfg) as conn:
-                    created = ra_create(conn, parts[0], data)
-                self._send_json(HTTPStatus.CREATED, created)
-            except PermissionError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-            except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc), cfg)})
-
-        def _handle_ra_update(self) -> None:
-            path = urlparse(self.path).path
-            if path.startswith("/v1/ra/") and not self._guard_local_api():
-                return
-            parts = self._ra_parts(path, need_id=True)
-            if not parts:
-                return
-            try:
-                data = json.loads(self._read_body().decode("utf-8") or "{}")
-                with connect(cfg) as conn:
-                    updated = ra_update(conn, parts[0], unquote(parts[1]), data)
-                if not updated:
+                    if action == "create":
+                        res = ra_create(conn, parts[0], data)
+                    elif action == "update":
+                        res = ra_update(conn, parts[0], unquote(parts[1]), data)
+                    else:
+                        res = ra_delete(conn, parts[0], unquote(parts[1]))
+                if not res:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                     return
-                self._send_json(HTTPStatus.OK, updated)
+                self._send_json(HTTPStatus.CREATED if action == "create" else HTTPStatus.OK, res)
             except PermissionError as exc:
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc), cfg)})
 
         def do_PUT(self) -> None:
-            self._handle_ra_update()
+            self._run_ra_mutation(urlparse(self.path).path, "update")
 
         def do_PATCH(self) -> None:
-            self._handle_ra_update()
+            self._run_ra_mutation(urlparse(self.path).path, "update")
 
         def do_DELETE(self) -> None:
-            path = urlparse(self.path).path
-            if path.startswith("/v1/ra/") and not self._guard_local_api():
-                return
-            parts = self._ra_parts(path, need_id=True)
-            if not parts:
-                return
-            try:
-                with connect(cfg) as conn:
-                    deleted = ra_delete(conn, parts[0], unquote(parts[1]))
-                if not deleted:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
-                    return
-                self._send_json(HTTPStatus.OK, deleted)
-            except PermissionError as exc:
-                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
-            except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": redact_secrets(str(exc), cfg)})
+            self._run_ra_mutation(urlparse(self.path).path, "delete")
 
     return CrmHandler
 
